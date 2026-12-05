@@ -1,4 +1,4 @@
-"""Single-GPU runner for the HER-GF acceleration harness."""
+"""Single-GPU experiment runner for HER-GF."""
 import argparse
 from contextlib import closing, contextmanager
 import ctypes

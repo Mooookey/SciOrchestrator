@@ -1,13 +1,13 @@
 # HER-GF 科研自动化入口
 
-修订时间　2026-12-05 21:44（北京时间）
+修订时间　2026-12-05 23:11（北京时间）
 
 主 Sol High 组织两台单机单卡。用 SQLite 登记许可、配额、结算和证据。科学方案与执行矩阵按批次绑定，可重复使用同一套 runner、角色和归档流程。
 
 ## 启动
 
 1. 阅读[开工清单](REQUIREMENTS.md)，准备 `binding.json`、`config.json`、执行矩阵及夸克批次目录。历史批次样例见清单。
-2. 用 [harness.py](../../tools/hergf-harness/harness.py) 执行 `open --input <binding.json>`，并用 `bind-root` 登记当前会话。实际输入通过临时文件或 stdin 提交，CLI 调用方式见 [状态服务](services/调度与状态.md)。
+2. 用 [harness.py](../../tools/harness/harness.py) 执行 `open --input <binding.json>`，并用 `bind-root` 登记当前会话。实际输入通过临时文件或 stdin 提交，CLI 调用方式见 [状态服务](services/调度与状态.md)。
 3. 每族先实现、由独立 Sol 审查，再在节点上 `prepare → claim → start → watch`。正式实现固定完整 SHA。一次运行需要核对参考、实际配置、容量和租约。执行与分析按族复用会话。四个子代理槽由调度按交接轮换。
 4. `finished` 交独立分析和同一名归档角色。计算期间可异步上传，计时时尽量错开。两台 GPU 工作排空后，通过 `power` 统一切到无卡，完成剩余传输、核验与回收，确认关机后 `close`。 [网盘与关机](services/回传与归档.md)
 
@@ -15,7 +15,7 @@
 
 | 配置 | 入口 |
 |---|---|
-| 科学方案与版本 | 新批次的 `binding.json` 中的 `plan_ref`、`plan_sha256`。用 `python -B F:/Research/tools/hergf-harness/harness.py --input <方案README> plan-digest` 计算摘要。 |
+| 科学方案与版本 | 新批次的 `binding.json` 中的 `plan_ref`、`plan_sha256`。用 `python -B F:/Research/tools/harness/harness.py --input <方案README> plan-digest` 计算摘要。 |
 | 计划范围和训练输入 | `binding.json` 的 `matrix` 与 `config`。矩阵控制族、授权、依赖和配额，训练配置控制实际输入、评价、输出。 |
 | 角色 Prompt | [驱动模板](prompts/实验驱动.md)、[共用实现与审查提示](prompts/实现与审查.md)、[探索提示](prompts/探索.md)及各[角色指南](agents)。模型声明在 [.codex/agents](../../.codex/agents)，四个子代理槽在 [.codex/config.toml](../../.codex/config.toml)。 |
 | 主机与凭证 | 双节点的 SSH alias、AutoDL 实例名、路由和路径填在批次绑定。网盘根与 `panel_password_file` 填在本机 ResearchTransfer 配置，由工具解锁对应实例。 |

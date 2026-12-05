@@ -1,10 +1,11 @@
-"""Windows control entry point for the single-node HER-GF experiment harness."""
+"""Control entry point for the HER-GF two-host experiment harness."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
@@ -19,8 +20,10 @@ from remote import RemoteError, Route
 from state import Batch, CapacityChanged, StateError, encode, timestamp_id
 
 
-RESEARCH = Path(__file__).resolve().parents[2]
-GUIDE = RESEARCH / 'cur_exp_guidance' / 'harness'
+FRAMEWORK = Path(__file__).resolve().parents[2]
+DEFAULT_RESEARCH = FRAMEWORK.parent if (FRAMEWORK / 'distribute.py').is_file() else FRAMEWORK
+RESEARCH = Path(os.environ.get('SCIORCHESTRATOR_RESEARCH_ROOT', DEFAULT_RESEARCH)).resolve()
+GUIDE = FRAMEWORK / 'cur_exp_guidance' / 'harness'
 BATCHES = RESEARCH / 'docs' / 'agent' / 'cloud' / 'project' / 'HER-GF' / 'experiments'
 GUIDES = {'root': '调度.md', 'code': '编码.md', 'review': '审查.md', 'execute': '执行.md',
           'analysis': '分析.md', 'archive': '归档.md'}
@@ -141,7 +144,7 @@ def add_node(batch, node):
                for n in binding['nodes']):
             raise StateError('Candidate Transfer requires a separate local runtime directory')
         checks = subprocess.run([node['transfer_python'], '-B',
-                                 str(RESEARCH / 'tools/research-transfer/transfer.py'), '--config',
+                                 str(FRAMEWORK / 'tools/research-transfer/transfer.py'), '--config',
                                  node['transfer_config'], 'doctor', '--panel'], capture_output=True,
                                 encoding='utf-8', timeout=90, check=False)
         if checks.returncode:

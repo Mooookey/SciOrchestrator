@@ -12,7 +12,7 @@ if os.name != 'nt':
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'research-transfer'))
-    from accel_runner import Runner, atomic, digest
+    from runner import Runner, atomic, digest
     from cloud import acknowledge, readback, submit
     from transfer_core import Queue, TransferError
 
