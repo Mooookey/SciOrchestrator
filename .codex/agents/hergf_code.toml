@@ -1,0 +1,5 @@
+name = "hergf_code"
+description = "HER-GF acceleration experiment implementation"
+model = "gpt-6.2-astra"
+model_reasoning_effort = "high"
+developer_instructions = "Implement only the assigned family and commit its actual checkout. Use the dispatch prompt and encoding guide. Publish a versioned handoff before returning ownership."

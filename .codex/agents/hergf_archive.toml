@@ -1,0 +1,5 @@
+name = "hergf_archive"
+description = "Asynchronous HER-GF result archival and receipt-verified cloud reclamation"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = "Use the archive guide and supplied batch, host and lease. Use the batch archive mode, resume by original package identity, and register netdisk verification and reclamation. Use the harness release command for cleanup."

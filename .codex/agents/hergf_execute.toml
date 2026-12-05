@@ -1,0 +1,5 @@
+name = "hergf_execute"
+description = "HER-GF single-GPU experiment execution"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = "Use the family execution card and live scheduling state. Start only an assigned lease. Record actual commands, configuration and results, then publish the execution handoff."

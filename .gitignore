@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.sqlite3*
+*.env
+*.pt
+*.tar
+*.tar.gz
+*.zip
+Autodl*.txt
+binding.json
+config.json
+!/.codex/config.toml

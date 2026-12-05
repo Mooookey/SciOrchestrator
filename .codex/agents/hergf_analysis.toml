@@ -1,0 +1,5 @@
+name = "hergf_analysis"
+description = "Independent HER-GF experiment evidence review"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = "Use the analysis guide and actual result files. Review independently from the executor and publish validity, measured differences and the next action."

@@ -1,0 +1,550 @@
+"""Windows control entry point for the single-node HER-GF experiment harness."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import csv
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+
+import archive
+from batch_inputs import inputs, plan_digest
+from remote import RemoteError, Route
+from state import Batch, CapacityChanged, StateError, encode, timestamp_id
+
+
+RESEARCH = Path(__file__).resolve().parents[2]
+GUIDE = RESEARCH / 'cur_exp_guidance' / 'harness'
+BATCHES = RESEARCH / 'docs' / 'agent' / 'cloud' / 'project' / 'HER-GF' / 'experiments'
+GUIDES = {'root': '调度.md', 'code': '编码.md', 'review': '审查.md', 'execute': '执行.md',
+          'analysis': '分析.md', 'archive': '归档.md'}
+
+
+def node_for(binding, identifier=None):
+    nodes = [node for node in binding['nodes'] if node['enabled'] and (
+        identifier is None or node['id'] == identifier)]
+    if len(nodes) != 1:
+        raise StateError('Select one configured online node')
+    return nodes[0]
+
+
+def inventory(route, node):
+    current = route.call(node, 'probe', {})
+    if 'runner_sha256' in node:
+        if current['node'] != node['id'] or current['runner_sha256'] != node['runner_sha256']:
+            raise StateError('Remote host alias or runner digest differs from the binding')
+    elif current['node'] != node['id'] or current['gpu'].split(',')[0] != node['gpu_uuid']:
+        raise StateError('Remote route does not match the legacy GPU binding')
+    return current
+
+
+def probe_nodes(binding):
+    def probe(node):
+        try:
+            with Route(node['route']) as route:
+                return {'ok': True, **inventory(route, node)}
+        except (OSError, KeyError, RuntimeError, ValueError) as error:
+            return {'node': node['id'], 'ok': False, 'error': str(error)}
+
+    nodes = [node for node in binding['nodes'] if node['enabled']]
+    if not nodes:
+        return []
+    with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+        return list(pool.map(probe, nodes))
+
+
+ASSET_PROBE = '''
+import importlib.metadata, json, pathlib, subprocess, sys, tempfile, yaml
+import torch, tinycudann, lpips, diff_gaussian_rasterization._C, simple_knn._C
+from hergf.config import resolve_config
+from hergf.data.dynerf import ObservationIndex
+runner = pathlib.Path(sys.argv[2])
+with tempfile.TemporaryDirectory(prefix='hergf-node-check-') as folder:
+    path = pathlib.Path(folder) / 'config.yaml'
+    path.write_text(yaml.safe_dump(json.loads(sys.argv[1])))
+    index = ObservationIndex(resolve_config(str(path)))
+def revision(path):
+    return subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
+print('HERGF_ASSETS ' + json.dumps({
+    'commit': revision(pathlib.Path.cwd()), 'runner': revision(runner.parents[1]),
+    'poses_sha256': index.manifest['poses_sha256'], 'point_cloud_sha256': index.manifest['point_cloud_sha256'],
+    'counts': {key: len(rows) for key, rows in index.splits.items()}, 'observation_digest': index.digest,
+    'runtime': [sys.version.split()[0], torch.__version__, torch.version.cuda,
+                importlib.metadata.version('tinycudann'), list(torch.cuda.get_device_capability(0))]
+}))
+'''
+
+
+def assets(route, node, config, binding):
+    command = 'cd ' + shlex.quote(node['repository']) + ' && ' + shlex.join([
+        'env', f"CUDA_VISIBLE_DEVICES={node['gpu']}", node['python'], '-B', '-c', ASSET_PROBE,
+        json.dumps(config), node['runner']])
+    reply = route.execute(command, 40)
+    for block in reply.get('content', []):
+        for line in block.get('text', '').splitlines():
+            if line.startswith('HERGF_ASSETS '):
+                facts = json.loads(line.partition(' ')[2])
+                if facts['commit'] != binding['baseline'] or any(
+                        facts[key] != binding['input'][key]
+                        for key in ('poses_sha256', 'point_cloud_sha256', 'counts')):
+                    raise StateError(f"Batch baseline or data differs on {node['id']}")
+                if node.get('runner_sha') and facts['runner'] != node['runner_sha']:
+                    raise StateError(f"Runner revision differs on {node['id']}")
+                return facts
+    raise StateError(f"Asset or CUDA preflight did not complete on {node['id']}")
+
+
+def add_node(batch, node):
+    binding = batch.binding()
+    if 'plan_ref' in binding:
+        raise StateError('New batches bind both hosts at open')
+    if node.get('enabled') is not True or type(node.get('gpu')) is not int or node['gpu'] < 0:
+        raise StateError('Supply an enabled node and its physical GPU index')
+    if not re.fullmatch(r'GPU-(?:[0-9a-f]{8}-)(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', node['gpu_uuid']):
+        raise StateError('Supply the verified GPU UUID')
+    for key in ('repository', 'root', 'runner', 'python', 'outbox', 'transfer_state'):
+        if not PurePosixPath(node[key]).is_absolute():
+            raise StateError(f'Supply an absolute Linux path for {key}')
+    for key in ('expected_bytes', 'package_bytes', 'reserve_bytes'):
+        if type(node[key]) is not int or node[key] <= 0:
+            raise StateError(f'Invalid capacity estimate: {key}')
+    if not re.fullmatch(r'[a-f0-9]{40}', node['runner_sha']):
+        raise StateError('Supply the verified runner commit')
+    if node not in binding['nodes']:
+        config = json.loads((batch.directory / binding['config']).read_text(encoding='utf-8-sig'))
+        peer = next(n for n in binding['nodes'] if n['enabled'])
+        with Route(peer['route']) as route:
+            source = inventory(route, peer)
+            baseline = assets(route, peer, config, binding)
+        with Route(node['route']) as route:
+            device = inventory(route, node)
+            candidate = assets(route, node, config, binding)
+        if device['host'] == source['host']:
+            raise StateError('This dual-node batch requires a distinct host and independent data disk')
+        for key in ('observation_digest', 'runtime'):
+            if candidate[key] != baseline[key]:
+                raise StateError(f"Node {node['id']} differs on {key}")
+        minimum = sum(node[key] for key in ('expected_bytes', 'package_bytes', 'reserve_bytes'))
+        if device['free_bytes'] < minimum:
+            raise StateError('Candidate node does not have room for one run and its archive')
+        transfer, _ = archive.transfer_config(node)
+        if (Path(transfer['archive_root']).resolve() != Path(binding['archive_root']).resolve()
+                or transfer['drive_root'] != binding['quark_root'] or not transfer.get('ssh_identity')):
+            raise StateError('Candidate Transfer requires the shared archive roots and a dedicated SSH key')
+        if any(Path(n['transfer_config']).resolve().parent == Path(node['transfer_config']).resolve().parent
+               for n in binding['nodes']):
+            raise StateError('Candidate Transfer requires a separate local runtime directory')
+        checks = subprocess.run([node['transfer_python'], '-B',
+                                 str(RESEARCH / 'tools/research-transfer/transfer.py'), '--config',
+                                 node['transfer_config'], 'doctor', '--panel'], capture_output=True,
+                                encoding='utf-8', timeout=90, check=False)
+        if checks.returncode:
+            raise StateError(f"Transfer preflight could not run for {node['id']}")
+        results = json.loads(checks.stdout)
+        missing = {key: results.get(key) for key in ('cloud_queue', 'archive_volume', 'panel')
+                   if results.get(key) != 'ready'}
+        if missing:
+            raise StateError(f"Transfer preflight failed for {node['id']}: {missing}")
+    batch.add_node(node)
+    target = batch.directory / 'binding.json'
+    with batch.write() as db:
+        binding = batch.meta(db, 'binding')
+        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=target.parent, delete=False) as out:
+            staged = Path(out.name)
+        try:
+            staged.write_text(json.dumps(binding, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+    return {'node': node['id'], 'nodes': [n['id'] for n in binding['nodes']], 'binding': str(target)}
+
+
+def remote_run(batch, action, lease):
+    row, node = batch.run_request(lease)
+    request = json.loads(row['request'])
+    try:
+        with Route(node['route']) as route:
+            query = {'lease': lease, 'after': row['sequence']}
+            if action == 'watch':
+                result = route.call(node, 'wait', {**query, 'seconds': 40}, timeout=50)
+            elif action == 'reconcile':
+                result = route.call(node, 'reconcile', query)
+            else:
+                if row['phase'] not in ('leased', 'unknown', 'running'):
+                    raise StateError('This attempt does not have a GPU lease')
+                if row['result'] and json.loads(row['result'])['kind'] == 'evaluation_needed':
+                    request['retry_evaluation'] = True
+                result = route.call(node, 'start', request)
+    except RemoteError:
+        batch.observe(lease, [], reachable=False)
+        raise
+    remote_status = result['status']
+    updated = batch.observe(lease, result['events'], reachable=remote_status != 'unknown',
+                            runner_status=remote_status)
+    updated.pop('request')
+    updated['runner'] = remote_status
+    if 'process' in result:
+        updated['process'] = result['process']
+    return updated
+
+
+def submit_archive(batch, lease):
+    row, node = batch.run_request(lease)
+    if row['phase'] != 'finished':
+        raise StateError('Only a finished run can be archived')
+    known = next(((facts, receipt) for key, facts, receipt in batch.transfers() if key == lease), None)
+    if known:
+        facts, receipt = known
+        if receipt:
+            return receipt
+    else:
+        with Route(node['route']) as route:
+            facts = archive.package_facts(route.call(node, 'seal', {'lease': lease}, timeout=480), node)
+        batch.archive(lease, facts)
+    archive.submit(node, facts)
+    return facts
+
+
+def release(batch, lease):
+    node = batch.run_request(lease)[1]
+    known = next(((facts, receipt) for key, facts, receipt in batch.transfers() if key == lease), None)
+    if not known or not known[1]:
+        raise StateError('Cloud originals require a completed archive receipt')
+    facts, _ = known
+    receipt = archive.inspect(node, facts).get('receipt')
+    if not receipt:
+        raise StateError('Cannot verify the batch archive receipt before reclamation')
+    batch.reclaim(lease)
+    request = {'lease': lease, 'receipt': receipt}
+    if 'transfer_state' in node:
+        request['transfer_state'] = node['transfer_state']
+    with Route(node['route']) as route:
+        result = route.call(node, 'release', request, timeout=240)
+    if (result.get('released') is not True or result.get('receipt') != facts['id']
+            or result.get('relative') != facts['relative']):
+        raise StateError('Source node did not confirm reclamation for this package')
+    batch.reclaim(lease, finish=True)
+    return result
+
+
+def output_index(batch):
+    target = batch.directory / 'runs.tsv'
+    staging = target.with_suffix('.tsv.partial')
+    fields = ('exp', 'comparison', 'number', 'node', 'lease', 'commit', 'relative', 'phase',
+              'verdict', 'evidence', 'archive_id', 'archive_file', 'reclaim_state', 'reclaim_reason')
+    binding = batch.binding()
+    modern = 'plan_ref' in binding
+    if modern:
+        fields += ('netdisk_path', 'archive_sha256')
+    with staging.open('w', encoding='utf-8', newline='') as stream:
+        rows = csv.DictWriter(stream, fields, delimiter='\t', extrasaction='ignore')
+        rows.writeheader()
+        for record in batch.status()['attempts']:
+            receipt = record['receipt'] or {}
+            row = {**record, 'archive_file': receipt.get('local_file')}
+            if modern and receipt:
+                row.update(netdisk_path='/'.join((binding['quark_root'], receipt['drive_relative'], receipt['name'])),
+                           archive_sha256=receipt['sha256'])
+            rows.writerow(row)
+    staging.replace(target)
+    return target
+
+
+def completion_index(batch):
+    state = batch.status()
+    stamp = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M')
+    lines = [f"# HER-GF 加速实验批次 {state['batch']} 完成索引", '', f'记录时间　{stamp}（北京时间）',
+             '', '逐 run 的实际提交、证据及归档位置见 [runs.tsv](runs.tsv)。', '',
+             '| 族 | 使用额度 | 交接 |', '|---|---:|---|']
+    for family in state['families']:
+        if family['allowance']:
+            handoff = family['handoff']
+            link = f'[最近交接]({handoff})' if handoff else '逐项证据见下方'
+            lines.append(f"| {family['exp']} | {family['used']} / {family['allowance']} | {link} |")
+    for family in state['families']:
+        if family['items']:
+            lines.extend(['', f"## {family['exp']}", ''])
+            lines.extend(f"- {item['id']} · {item['outcome']} · [证据]({item['evidence']})"
+                         for item in family['items'])
+    if 'plan_ref' in batch.binding():
+        deferred = [family['exp'] for family in state['families'] if not family['allowance']]
+        if deferred:
+            lines.extend(['', '待指令实验族 ' + '、'.join(deferred)])
+    else:
+        lines.extend(['', '待指令项包括 EXP11–13、EXP06 原生 Hash 和 EXP18 CE3。'])
+    target = batch.directory / 'COMPLETED.md'
+    temp = target.with_suffix('.md.partial')
+    temp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    temp.replace(target)
+    return target
+
+
+def context(batch, session=None, exp=None, role=None, lease=None, commit=None):
+    if not session and (role not in GUIDES or role not in ('root', 'archive') and not exp):
+        raise StateError('Provide session, or role and family')
+    current = batch.context(session, exp, role, lease, commit)
+    if current is None:
+        return None
+    binding = batch.binding()
+    lines = [f"HER-GF 批次 {binding['batch']}", f"角色: {current['role']}",
+             f"状态库: {batch.path}", f"计划: {(batch.directory / binding.get('plan_ref', binding.get('plan'))).resolve()}",
+             f"状态命令: python -B {Path(__file__)} --batch {binding['batch']} status",
+             f"角色指南: {GUIDE / 'agents' / GUIDES[current['role']]}",
+             f"驱动 Prompt: {GUIDE / 'prompts' / '实验驱动.md'}"]
+    if 'plan_ref' in binding:
+        lines.append(f"方案 SHA-256: {binding['plan_sha256']}")
+    if current['role'] == 'archive' and not current.get('exp'):
+        pending = [row for row in batch.status()['attempts'] if row['phase'] == 'finished'
+                   and row['reclaim_state'] not in ('released', 'retained')]
+        for row in pending[:8]:
+            lines.append(f"待归档或回收: {row['node']} {row['lease']} ({row['reclaim_state']})")
+    if current.get('exp'):
+        lines.extend([f"实验: {current['exp']}", f"执行单: {current['card']}",
+                      f"所有权版本: {current['version']}",
+                      f"当前所有者: {current['owner'] or '未分配'}"])
+        if current['handoff'] and 'handoffs' not in current:
+            lines.append(f"最近提交交接: {batch.directory / current['handoff']}")
+        if current['latest_attempt']:
+            attempt = current['latest_attempt']
+            lines.append(f"最近任务: {attempt['lease']} ({attempt['phase']})")
+        if 'handoffs' in current:
+            lines.append(f"方案入口及节: {current['plan_section']}")
+            lines.append(f"有效尝试 已用 {current['used']} / 预留 {current['reserved']} / 上限 {current['allowance']}")
+            lines.append(f"待覆盖项目: {', '.join(current['pending'])}")
+            for stage, handoff in current['handoffs'].items():
+                lines.append(f"{stage} ({handoff['subject']}): {batch.directory / handoff['path']}")
+            if current['role'] in ('code', 'review'):
+                lines.append((GUIDE / 'prompts' / '实现与审查.md').read_text(encoding='utf-8').strip())
+            if current['role'] in ('code', 'review', 'execute', 'analysis'):
+                lines.append((GUIDE / 'prompts' / '探索.md').read_text(encoding='utf-8').strip())
+        if not current['current'] and current['role'] != 'archive':
+            lines.append('此会话的写入权已转交，请交回主会话。')
+    return '\n'.join(lines)
+
+
+def hook(event, root=BATCHES):
+    name = event.get('hook_event_name')
+    if name == 'SessionStart' and event.get('source') in ('compact', 'resume'):
+        session = event.get('session_id')
+    elif name == 'SubagentStart':
+        session = event.get('agent_id')
+    else:
+        return None
+    if not session:
+        return None
+    matches = []
+    for path in root.glob('????????-??????/state.sqlite3'):
+        try:
+            result = context(Batch(path.parent), session)
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+        if result is not None:
+            matches.append(result)
+    if len(matches) == 1:
+        return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': matches[0]}}
+    return None
+
+
+def preflight(batch, binding, retry=False):
+    config, _, _, _, _ = inputs(batch.directory, binding)
+    failures = {}
+    observed = {}
+
+    def verify(node):
+        settings, _ = archive.transfer_config(node)
+        if (settings.get('archive_mode') != 'drive' or settings['ssh_host'] != node['id'] or
+                settings['console_instance'] != node['console_instance'] or settings['drive_root'] != binding['quark_root']):
+            raise StateError('Netdisk worker differs from the host, console instance or destination binding')
+        with Route(node['route']) as route:
+            facts = route.call(node, 'preflight', {
+                **{key: binding[key] for key in ('baseline', 'scene_root', 'input')}, 'config': config})
+        if facts['node'] != node['id'] or facts['runner_sha256'] != node['runner_sha256']:
+            raise StateError('Host alias or runner digest differs from the binding')
+        if not facts['outbox_ready'] or facts['gpu_count'] != 1:
+            raise StateError('Prepare the outbox and boot with one GPU')
+        minimum = node['expected_bytes'] + 2 * node['package_bytes'] + node['reserve_bytes']
+        if facts['free_bytes'] < minimum:
+            raise StateError(f'Available {facts["free_bytes"]:,} bytes, required {minimum:,} bytes')
+        panel = archive.panel_request(node, binding['batch'], 'check', timeout=25, retry=retry)
+        if not panel:
+            raise StateError('Start the netdisk worker and wait for the batch folder check')
+        archive.transfer_modules()
+        from worker import run_cloud
+        if run_cloud(settings, 'capabilities') != {'instance': node['transfer_instance'], 'netdisk_readback': True}:
+            raise StateError('Deploy the new source transfer queue for this host')
+        return facts
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {node['id']: pool.submit(verify, node) for node in binding['nodes']}
+        for host, result in jobs.items():
+            try:
+                observed[host] = result.result()
+            except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as error:
+                failures[host] = str(error)
+    if len({entry['host'] for entry in observed.values()}) != len(observed):
+        failures['hosts'] = 'Both routes identify the same remote host'
+    return {'ready': not failures, 'hosts': observed, 'failures': failures}
+
+
+def batch_power(batch, target, retry=False, seconds=10):
+    if target not in ('cpu', 'off'):
+        raise StateError('Power target must be cpu or off')
+    if type(seconds) is not int or not 0 <= seconds <= 25:
+        raise StateError('Power event wait must be between 0 and 25 seconds')
+    nodes = batch.binding()['nodes']
+    power = batch.begin_power(target)
+    if target == 'cpu' and not power.get('runtime_checked'):
+        for current in probe_nodes(batch.binding()):
+            if not current['ok'] or (current['gpu_count'] != 0 and not current['gpu_idle']):
+                raise StateError(f'{current["node"]}: verify the host is reachable with no GPU work before switching')
+        power = batch.confirm_power_runtime()
+    errors = {}
+
+    def advance(action, stage):
+        nonlocal power
+        pending = [node for node in nodes if power['nodes'].get(node['id']) not in {stage, 'cpu'}]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [(node, pool.submit(archive.panel_request, node, batch.directory.name, action,
+                                          timeout=seconds, retry=retry)) for node in pending]
+        for node, request in requests:
+            host = node['id']
+            try:
+                if not request.result():
+                    continue
+                if stage == 'cpu':
+                    with Route(node['route']) as route:
+                        facts = inventory(route, node)
+                    if facts['gpu_count'] != 0 or not facts['outbox_ready']:
+                        raise StateError('Waiting for the correct source to return without a GPU')
+                    settings, _ = archive.transfer_config(node)
+                    archive.transfer_modules()
+                    from worker import run_cloud
+                    run_cloud(settings, 'status')
+                power = batch.record_power(host, target, stage)
+            except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as error:
+                errors[host] = str(error)
+
+    if target == 'cpu':
+        advance('drain-off', 'stopped')
+        if len(power['nodes']) == 2:
+            advance('cpu', 'cpu')
+    else:
+        advance('final-off', 'off')
+    return {**power, 'complete': len(power['nodes']) == 2 and set(power['nodes'].values()) == {target},
+            'errors': errors}
+
+
+def dispatch(batch, command, payload):
+    if command == 'open':
+        if 'plan_ref' in payload and not batch.path.is_file():
+            result = preflight(batch, payload)
+            if not result['ready']:
+                raise StateError(encode(result))
+        batch.initialize(payload, GUIDE / 'experiments')
+        return {'batch': batch.directory.name, 'state': str(batch.path)}
+    if command == 'status':
+        return batch.status(payload.get('exp'))
+    if command == 'preflight':
+        return preflight(batch, payload['binding'], payload.get('retry', False))
+    if command == 'power':
+        return batch_power(batch, **payload)
+    if command == 'add-node':
+        return add_node(batch, payload['node'])
+    if command == 'probe' and payload.get('all') is True:
+        return {'nodes': probe_nodes(batch.binding())}
+    if command in ('start', 'reconcile', 'watch'):
+        return remote_run(batch, command, payload['lease'])
+    if command == 'submit-archive':
+        return submit_archive(batch, payload['lease'])
+    if command == 'archive-wait':
+        return archive.wait(batch, **payload)
+    if command == 'release':
+        return release(batch, payload['lease'])
+    if command == 'index':
+        return {'runs': str(output_index(batch))}
+    if command == 'close':
+        if not batch.status()['closed']:
+            batch.close()
+        return {'closed': True, 'runs': str(output_index(batch)), 'index': str(completion_index(batch))}
+    if command == 'context':
+        return {'context': context(batch, **payload)}
+    if command in ('probe', 'provision', 'prepare', 'claim'):
+        node = node_for(batch.binding(), payload.pop('node', None))
+        with Route(node['route']) as route:
+            if command == 'probe':
+                return inventory(route, node)
+            if command == 'provision':
+                return route.call(node, 'provision', {'exp': payload['exp'],
+                                                    'baseline': batch.binding()['baseline'],
+                                                    **({'batch': batch.directory.name} if 'runner_sha256' in node else {})})
+            if command == 'prepare':
+                config = payload.pop('config_file', None)
+                if config:
+                    payload['config'] = json.loads(Path(config).read_text(encoding='utf-8-sig'))
+                binding = batch.binding()
+                verified = route.call(node, 'verify', {
+                    'exp': payload['exp'], 'commit': payload['commit'], 'config': payload['config'],
+                    'baseline': binding['baseline'], 'input': binding['input'],
+                    **({key: binding[key] for key in ('seed', 'scene_root')} if 'plan_ref' in binding else {}),
+                    'deployment': payload.get('deployment')})
+                payload['config'] = verified['config']
+                row = batch.prepare(node=node['id'], **payload)
+                return {key: row[key] for key in ('id', 'exp', 'item', 'reference')}
+            capacity = batch.capacity_snapshot(node['id'])
+            try:
+                request = batch.claim(node=node['id'], capacity=capacity, inventory=inventory(route, node),
+                                      **payload)
+            except CapacityChanged:
+                capacity = batch.capacity_snapshot(node['id'])
+                request = batch.claim(node=node['id'], capacity=capacity, inventory=inventory(route, node),
+                                      **payload)
+            return {key: request[key] for key in ('comparison', 'attempt', 'lease', 'node', 'gpu',
+                                                  'commit', 'relative') if key in request}
+    method = {'bind-root': batch.bind_root, 'bind-archive': batch.bind_archive,
+              'archive-handoff': batch.archive_handoff, 'assign': batch.assign, 'handoff': batch.handoff,
+              'settle': batch.settle, 'coverage': batch.coverage, 'block': batch.block}[command]
+    return method(**payload) or {'ok': True}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--batch')
+    parser.add_argument('--input', type=Path, help='JSON payload from a file, or - for stdin')
+    parser.add_argument('command', choices=(
+        'open', 'preflight', 'plan-digest', 'add-node', 'status', 'bind-root', 'bind-archive', 'archive-handoff',
+        'assign', 'handoff', 'context', 'probe', 'provision', 'prepare', 'power',
+        'claim', 'start', 'watch', 'reconcile', 'settle', 'coverage', 'block', 'submit-archive',
+        'archive-wait', 'release', 'index', 'close', 'hook'))
+    args = parser.parse_args()
+    try:
+        if args.command == 'hook':
+            result = hook(json.loads(sys.stdin.buffer.read().decode('utf-8-sig')))
+            if result:
+                print(encode(result))
+            return 0
+        if args.command == 'plan-digest':
+            print(plan_digest(args.input.resolve()))
+            return 0
+        if args.batch is None:
+            parser.error('--batch is required')
+        batch = Batch(BATCHES / timestamp_id(args.batch))
+        payload = {}
+        if args.input:
+            raw = (sys.stdin.buffer.read().decode('utf-8-sig') if str(args.input) == '-' else
+                   args.input.read_text(encoding='utf-8-sig'))
+            payload = json.loads(raw)
+        print(json.dumps(dispatch(batch, args.command, payload), ensure_ascii=True, indent=2))
+        return 0
+    except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        print(encode({'error': str(error)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

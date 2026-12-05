@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "SessionStart": [{
+      "matcher": "^(compact|resume)$",
+      "hooks": [{"type": "command", "command": "python -B F:/Research/tools/hergf-harness/harness.py hook"}]
+    }],
+    "SubagentStart": [{
+      "matcher": "^hergf_(code|review|execute|analysis|archive)$",
+      "hooks": [{"type": "command", "command": "python -B F:/Research/tools/hergf-harness/harness.py hook"}]
+    }]
+  }
+}

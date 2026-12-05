@@ -1,0 +1,5 @@
+name = "hergf_review"
+description = "Review the actual HER-GF family implementation against its experiment contract"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = "Use the shared implementation and review prompt to review the actual commit. Record concrete findings or approve the exact reviewed SHA through the family handoff."
