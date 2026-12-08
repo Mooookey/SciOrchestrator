@@ -9,6 +9,7 @@
 | `cur_exp_guidance/harness/` | 开工清单、角色、派发 Prompt、交接与服务契约 |
 | `tools/harness/` | 调度 CLI、SQLite 状态、MCP 适配、云端 `runner.py` 及测试 |
 | `tools/research-transfer/` | 本机上传与核验 worker、云端源队列及测试 |
+| `tools/codex-notify/` | Windows Codex 对话逐条转发到飞书与开关脚本 |
 | `.codex/` | 角色和 Hook 配置 |
 | `legacy/cloud/` | 两台旧 runner 的独立源码快照 |
 
@@ -30,6 +31,8 @@ python3 -B distribute.py cloud --to /root/autodl-tmp/SciOrchestrator
 仅有 research MCP 时，用 `distribute.py cloud-bundle` 生成提交限定的包，通过具名路由把包送入同版分发脚本的 `install-cloud --to /root/autodl-tmp/SciOrchestrator`。Windows 与云端分发都写入 `.sci-orchestrator-revision`，可在相同命令上加 `--check` 校验。批次绑定填云端 `tools/harness/runner.py` 的路径及实际 SHA-256。源码检出、数据、旧实验工作树和运行目录与工具部署分别管理。
 
 控制端可以直接运行源码仓库内的 CLI，默认从上级 Research 根查批次。其他检出位置用 `SCIORCHESTRATOR_RESEARCH_ROOT` 指明 Research 根。Codex 从工作区启动 Hook，项目配置变化后在 `/hooks` 核验信任。
+
+Windows 上可在批次开工时开启 [飞书通知](tools/codex-notify/README.md)，转发选定 Codex 对话的中途简报和最终回复。
 
 ## 历史恢复
 

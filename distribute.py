@@ -20,7 +20,7 @@ CLOUD = (
     'tools/research-transfer/transfer.py',
     'tools/research-transfer/transfer_core.py',
 )
-CONTROL = ('.codex', 'cur_exp_guidance/harness', 'tools/harness', 'tools/research-transfer')
+CONTROL = ('.codex', 'cur_exp_guidance/harness', 'tools/harness', 'tools/research-transfer', 'tools/codex-notify')
 REVISION = '.sci-orchestrator-revision'
 
 

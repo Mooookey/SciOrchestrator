@@ -1,6 +1,8 @@
 # HER-GF 批次开工清单
 
-修订时间　2026-12-05 23:11（北京时间）
+修订日期　2026-12-08（北京时间）
+
+可选飞书通知。在 Windows 上从本批调度对话运行 `./tools/codex-notify/start.ps1`，配置和关闭见[飞书通知说明](../../tools/codex-notify/README.md)。
 
 新批次目录在 Research 工作区的 `docs/agent/cloud/project/HER-GF/experiments/<北京时间批次>`。可参照同级历史批次 `20261128-204303` 内的 `binding.json` 和 `config.json` 准备输入。
 
