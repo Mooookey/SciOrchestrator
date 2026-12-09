@@ -218,6 +218,29 @@ class Dispatch(unittest.TestCase):
                           recovered['resume_lease'], recovered['resume_relative']),
                          (repaired_commit, first['commit'], first['lease'], first['relative']))
 
+    def test_failed_zero_item_reference_can_repair_its_commit_without_rebinding_dependents(self):
+        first = self.claim('LF0')
+        self.batch.observe(first['lease'], [dict(self.event(first, 1, 'failed'), stage='train')])
+        updated = dict(identifier='LF0', exp='EXP16', item=None, reference=None, variant='LF0',
+                       commit='a' * 40, config=self.config, previous_commit=BASELINE, repair_failed=first['lease'])
+        with self.assertRaisesRegex(StateError, 'settled failed attempts'):
+            self.batch.prepare(**updated)
+        self.settle_attempt(first, verdict='failed')
+        with self.assertRaisesRegex(StateError, 'retain the prepared comparison inputs'):
+            self.batch.prepare(**updated, stop_after=3000)
+        self.batch.prepare(**updated)
+        with self.assertRaisesRegex(StateError, 'requires its failed training lease'):
+            self.claim('LF0', version=5)
+        with self.assertRaisesRegex(StateError, 'explicit source commit'):
+            self.claim('LF0', version=5, resume_failed=first['lease'])
+        repaired = self.claim('LF0', version=5, resume_failed=first['lease'], resume_source_commit=BASELINE)
+        self.assertEqual((repaired['comparison'], repaired['item'], repaired['attempt'], repaired['resume_relative'],
+                          repaired['resume_source_commit'], repaired['commit']),
+                         ('LF0', None, 2, first['relative'], BASELINE, 'a' * 40))
+        self.batch.observe(repaired['lease'], [self.event(repaired, 1, 'finished')])
+        self.settle_attempt(repaired, version=5)
+        self.assertEqual(self.claim('LF1', version=9)['comparison'], 'LF1')
+
     def test_archive_before_done_and_content_conflict(self):
         run = self.claim('LF0')
         facts, receipt = self.acknowledge(run)

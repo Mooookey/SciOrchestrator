@@ -427,7 +427,7 @@ class Batch:
             self.save_handoff(db, family, 'archive', self.attempt_subject(attempt), path)
 
     def prepare(self, *, identifier, exp, item, reference, commit, config, variant, node=None,
-                previous_commit=None, **options):
+                previous_commit=None, repair_failed=None, **options):
         safe_name(identifier)
         safe_name(variant)
         if not re.fullmatch(r'[0-9a-f]{40}', commit):
@@ -435,6 +435,9 @@ class Batch:
         if previous_commit is not None and (not isinstance(previous_commit, str) or
                                             not re.fullmatch(r'[0-9a-f]{40}', previous_commit)):
             raise StateError('Use a full previous Git commit SHA')
+        if repair_failed is not None and (not previous_commit or not isinstance(repair_failed, str) or
+                                          not re.fullmatch(r'[a-f0-9]{32}', repair_failed)):
+            raise StateError('Training repair requires the previous commit and a full failed lease ID')
         if item is not None and not reference:
             raise StateError('A variant needs an explicit reference comparison')
         binding = self.binding()
@@ -474,6 +477,8 @@ class Batch:
             if name in options and (type(options[name]) is not int or options[name] <= 0):
                 raise StateError(f'{name} must be a positive integer')
         payload = {'commit': commit, 'variant': variant, 'config': config, **options}
+        if repair_failed is not None:
+            payload['repair_failed'] = repair_failed
         serialized = encode(payload)
         with self.write() as db:
             current_binding = self.meta(db, 'binding')
@@ -519,8 +524,11 @@ class Batch:
                 if old['request'] != serialized:
                     if previous_commit is None or prior['commit'] != previous_commit or commit == previous_commit:
                         raise StateError('Comparison inputs differ from the expected previous commit')
-                    if old['valid'] or old['reserved'] or db.execute(
-                            'SELECT 1 FROM attempt WHERE comparison=?', (identifier,)).fetchone():
+                    if old['valid'] or old['reserved']:
+                        raise StateError('A comparison with an attempt cannot be prepared with different inputs')
+                    if repair_failed is not None:
+                        self.prepare_repair(db, old, prior, payload, node, repair_failed)
+                    elif db.execute('SELECT 1 FROM attempt WHERE comparison=?', (identifier,)).fetchone():
                         raise StateError('A comparison with an attempt cannot be prepared with different inputs')
                     db.execute('UPDATE comparison SET request=? WHERE id=?', (serialized, identifier))
                     db.execute('DELETE FROM comparison_node WHERE comparison=?', (identifier,))
@@ -534,6 +542,23 @@ class Batch:
                            (identifier, exp, item, reference, serialized))
             db.execute('INSERT OR IGNORE INTO comparison_node VALUES (?,?)', (identifier, node))
             return dict(self.comparison(db, identifier))
+
+    def prepare_repair(self, db, comparison, previous, repaired, node, lease):
+        identifier = comparison['id']
+        binding = self.meta(db, 'binding')
+        if identifier == binding.get('group', {}).get('reference'):
+            raise StateError('The shared B0 comparison retains its frozen implementation')
+        ignored = {'commit', 'repair_failed'}
+        if ({key: value for key, value in previous.items() if key not in ignored} !=
+                {key: value for key, value in repaired.items() if key not in ignored}):
+            raise StateError('A training repair must retain the prepared comparison inputs')
+        if db.execute("""SELECT 1 FROM attempt WHERE comparison=?
+                          AND (phase!='failed' OR verdict IS NULL OR verdict!='failed')""",
+                      (identifier,)).fetchone():
+            raise StateError('Training repair requires settled failed attempts')
+        if self.attempt(db, lease)['comparison'] != identifier:
+            raise StateError('Training repair must resume a failed attempt of this comparison')
+        self.failed_training_origin(db, comparison, previous, node, lease, None)
 
     @staticmethod
     def budget(db, exp):
@@ -624,8 +649,11 @@ class Batch:
             if not (same_item and same_inputs and not origin['valid'] and
                     source_commit == previous['commit'] and source_commit != spec['commit']):
                 raise StateError('A repair comparison requires the explicit source commit and matching inputs')
-        elif source_commit is not None or previous['commit'] != spec['commit']:
-            raise StateError('Training recovery source commit differs from the prepared comparison')
+        elif previous['commit'] == spec['commit']:
+            if source_commit is not None:
+                raise StateError('Training recovery source commit differs from the prepared comparison')
+        elif spec.get('repair_failed') != lease or source_commit != previous['commit']:
+            raise StateError('Training repair requires the prepared failed lease and explicit source commit')
         self.require_sources(db, {'resume_lease': lease}, node)
         return previous
 
@@ -683,6 +711,8 @@ class Batch:
                 origin = self.failed_training_origin(db, cmp, spec, node, resume_failed, resume_source_commit)
             elif resume_source_commit is not None:
                 raise StateError('A recovery source commit requires the failed training lease')
+            elif spec.get('repair_failed') and not retry_evaluation:
+                raise StateError('Prepared training repair requires its failed training lease')
             # Existing run and outbox bytes are already deducted from filesystem free space.
             estimates = json.loads(attempt['request']) if retry_evaluation else spec
             overrides = {'expected_bytes': expected_bytes, 'package_bytes': package_bytes}
