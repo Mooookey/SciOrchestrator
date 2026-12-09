@@ -5,10 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 
 import archive
 from batch_inputs import plan_digest
-from harness import batch_power, context, hook
+from harness import batch_power, context, dispatch, hook
 from state import Batch, StateError
 
 
@@ -24,13 +25,24 @@ class BatchV2(unittest.TestCase):
 
     def make_batch(self, batch_id, exp, baseline):
         batch = Batch(self.root / batch_id)
-        plan = batch.directory / 'plan' / 'README.md'
+        plan = self.root / 'plans' / batch_id / 'README.md'
         plan.parent.mkdir(parents=True)
-        plan.write_text('# Science\n\n## Derived\n', encoding='utf-8')
+        batch.directory.mkdir()
+        plan.write_text('# Science\n\n## Derived\n## Continue\n## Recover\n## Archive\n', encoding='utf-8')
         (batch.directory / 'config.json').write_text(json.dumps(self.config), encoding='utf-8')
-        (batch.directory / 'matrix.json').write_text(json.dumps({'families': [
-            {'id': exp, 'folder': exp, 'plan': 'README.md#derived', 'items': ['fast'], 'allowance': 1},
-        ]}), encoding='utf-8')
+        reading = {role: {'always': [{'doc': 'README.md#derived', 'scope': role + '-required'}]}
+                   for role in ('code', 'review', 'execute', 'analysis')}
+        reading['code']['always'].append({'source': 'hergf/model/state.py', 'symbol': 'PointStore'})
+        reading['execute'].update(
+            next=[{'doc': 'README.md#continue', 'scope': 'next-required'}],
+            resume=[{'doc': 'README.md#recover', 'scope': 'resume-required'}],
+            explore=[{'doc': 'README.md#derived', 'scope': 'explore-required'}])
+        matrix = {
+            'reading': {'archive': {'always': [{'doc': 'README.md#archive', 'scope': 'archive-required'}]}},
+            'families': [{'id': exp, 'folder': exp, 'plan': 'README.md#derived', 'items': ['fast'],
+                          'allowance': 1, 'reading': reading}],
+        }
+        (batch.directory / 'matrix.json').write_text(json.dumps(matrix), encoding='utf-8')
         nodes = [
             {'id': host, 'route': host, 'console_instance': host, 'transfer_instance': host,
              'root': '/runs/' + host, 'repository': '/code', 'runner': '/runner.py', 'python': '/python',
@@ -42,7 +54,7 @@ class BatchV2(unittest.TestCase):
                        'nodes': nodes, 'scene': 'synthetic', 'scene_root': '/data/synthetic',
                        'seed': 17, 'evaluation': {}, 'input': {'poses_sha256': 'a' * 64,
                                                             'point_cloud_sha256': 'b' * 64},
-                       'plan_ref': 'plan/README.md', 'plan_sha256': plan_digest(plan),
+                       'plan_ref': str(plan), 'plan_sha256': plan_digest(plan),
                        'config': 'config.json', 'matrix': 'matrix.json', 'quark_root': 'HER-GF'}
 
     def handoff(self, path):
@@ -69,7 +81,8 @@ class BatchV2(unittest.TestCase):
         start = self.handoff(f'execution/{subject}/start.md')
         self.batch.handoff('READOUT', 'exec', assigned['version'], start, lease=lease, stage='start')
         resume = hook({'hook_event_name': 'SessionStart', 'session_id': 'exec', 'source': 'compact'}, self.root)
-        self.assertIn(str(self.batch.directory / start), resume['hookSpecificOutput']['additionalContext'])
+        start_link = quote((self.batch.directory / start).as_posix(), safe='/:')
+        self.assertIn(start_link, resume['hookSpecificOutput']['additionalContext'])
         self.batch.observe(lease, [{'lease': lease, 'seq': 2, 'kind': 'finished'}])
         finished = self.handoff(f'execution/{subject}/finished.md')
         returned = self.batch.handoff('READOUT', 'exec', assigned['version'], finished, lease=lease, stage='finished')
@@ -85,7 +98,7 @@ class BatchV2(unittest.TestCase):
         second, binding = self.make_batch('20261205-180001', 'OTHER', '3' * 40)
         second.initialize(binding, None)
         self.assertEqual(second.status()['families'][0]['exp'], 'OTHER')
-        self.assertIn('预期信号', context(self.batch, exp='READOUT', role='execute'))
+        self.assertIn('预期信号', context(self.batch, exp='READOUT', role='execute', stage='explore'))
         with self.assertRaisesRegex(StateError, 'review'):
             self.prepare('new', self.commit)
         self.batch.assign('READOUT', 'code', 'code', 0)
@@ -143,3 +156,130 @@ class BatchV2(unittest.TestCase):
         self.binding['nodes'][1]['id'] = self.binding['nodes'][0]['id']
         with self.assertRaisesRegex(ValueError, 'distinct id'):
             self.batch.initialize(self.binding, None)
+
+
+    def test_generated_index_and_context_share_role_material(self):
+        preview = dispatch(self.batch, 'render-index', self.binding)['markdown']
+        self.assertFalse((self.batch.directory / 'INDEX.md').exists())
+        with patch('harness.preflight', return_value={'ready': True}):
+            result = dispatch(self.batch, 'open', self.binding)
+        index = Path(result['reading_index'])
+        self.assertEqual(index.read_text(encoding='utf-8'), preview)
+        first = context(self.batch, role='execute', exp='READOUT')
+        self.assertIn('execute-required', preview)
+        self.assertIn('execute-required', first)
+        self.assertNotIn('analysis-required', first)
+        self.assertNotIn('PointStore', first)
+        self.assertIn('PointStore', context(self.batch, role='code', exp='READOUT'))
+        self.assertIn('archive-required', context(self.batch, role='archive'))
+        self.assertIn('next-required', context(self.batch, role='execute', exp='READOUT', stage='next'))
+        with patch('harness.preflight') as check:
+            self.assertEqual(dispatch(self.batch, 'open', self.binding)['reading_index'], str(index))
+            check.assert_not_called()
+        self.assertEqual(Path(dispatch(self.batch, 'index', {})['runs']).name, 'runs.tsv')
+        self.assertEqual(plan_digest(Path(self.binding['plan_ref'])), self.binding['plan_sha256'])
+
+    def test_index_validation_and_frozen_context(self):
+        path = self.batch.directory / 'matrix.json'
+        unchanged = path.read_text(encoding='utf-8')
+        for role, stage, entries, message in (
+            ('execute', 'always', [], r'exec.*always'),
+            ('review', 'always', [{'doc': 'README.md#missing'}], r'review.*section'),
+            ('analysis', 'resume', [{'doc': '../README.md'}], r'analysis.*relative path'),
+            ('execute', 'wrong', [{'doc': 'README.md'}], r'exec.*stages'),
+            ('invalid', 'always', [{'doc': 'README.md'}], r'READOUT.*reading'),
+            ('code', 'always', [{'source': 'hergf/x.py', 'symbol': ''}], r'code.*symbol'),
+        ):
+            with self.subTest(role=role, stage=stage, message=message):
+                matrix = json.loads(unchanged)
+                matrix['families'][0]['reading'].setdefault(role, {})[stage] = entries
+                path.write_text(json.dumps(matrix), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, message):
+                    dispatch(self.batch, 'render-index', self.binding)
+        path.write_text(unchanged, encoding='utf-8')
+        self.batch.initialize(self.binding, None)
+        self.batch.bind_root('root')
+        plan = Path(self.binding['plan_ref'])
+        plan.write_text('# site changed\n', encoding='utf-8')
+        with self.assertRaisesRegex(StateError, 'frozen plan_sha256'):
+            context(self.batch, session='root')
+        recovery = hook({'hook_event_name': 'SessionStart', 'source': 'compact', 'session_id': 'root'}, self.root)
+        self.assertIn('上下文恢复失败', recovery['hookSpecificOutput']['additionalContext'])
+
+    def test_dispatch_and_resume_pin_commit_attempt_and_reference(self):
+        self.batch.initialize(self.binding, None)
+
+        def approve(commit, version):
+            owner = self.batch.assign('READOUT', 'code', 'code', version)
+            self.batch.handoff('READOUT', 'code', owner['version'],
+                               self.handoff(f'implementation/{commit}.md'), commit=commit)
+            owner = self.batch.assign('READOUT', 'review', 'review', version + 2, commit=commit)
+            self.batch.handoff('READOUT', 'review', owner['version'],
+                               self.handoff(f'review/{commit}.md'), commit=commit, approved=True)
+            return version + 4
+
+        version = approve(self.commit, 0)
+        self.prepare('base', self.baseline)
+        ref, version = self.run_and_settle('base', version)
+        first_event = {'hook_event_name': 'SubagentStart', 'agent_id': 'exec-new'}
+        self.assertIsNone(hook(first_event, self.root))
+        self.batch.prepare(identifier='fast', exp='READOUT', item='fast', reference='base',
+                           commit=self.commit, variant='fast', config=self.config, node='host-a')
+        first, version = self.run_and_settle('fast', version)
+        self.assertEqual(first['reference_lease'], ref['lease'])
+        newer = '3' * 40
+        version = approve(newer, version)
+        chosen = context(self.batch, role='execute', exp='READOUT', lease=first['lease'])
+        self.assertIn(f"implementation/{self.commit}.md", chosen)
+        self.assertNotIn(f"implementation/{newer}.md", chosen)
+        self.assertIn("host-a", chosen)
+        self.assertIn(first['relative'], chosen)
+        self.assertIn(ref['lease'], chosen)
+        with self.assertRaisesRegex(StateError, 'different comparison'):
+            context(self.batch, role='execute', lease=first['lease'], comparison='base')
+        with self.assertRaisesRegex(StateError, 'commit differs'):
+            context(self.batch, role='execute', lease=first['lease'], commit=newer)
+        with self.assertRaisesRegex(StateError, 'different family'):
+            context(self.batch, role='execute', exp='OTHER', lease=first['lease'])
+        # A later valid reference attempt must not replace the first attempt's pinned reference.
+        node = 'host-a'
+        assigned = self.batch.assign('READOUT', 'execute', 'exec', version)
+        later_ref = self.batch.claim('base', node, 'exec', assigned['version'],
+                                     {'gpu_idle': True, 'free_bytes': 1000},
+                                     self.batch.capacity_snapshot(node), rerun=True)
+        self.batch.observe(later_ref['lease'], [{'lease': later_ref['lease'], 'seq': 1, 'kind': 'finished'}])
+        received = self.batch.handoff('READOUT', 'exec', assigned['version'],
+                                      self.handoff('execution/base-a02/finished.md'),
+                                      lease=later_ref['lease'], stage='finished')
+        analyst = self.batch.assign('READOUT', 'analysis', 'analysis', received['version'],
+                                    lease=later_ref['lease'])
+        evidence = self.handoff('analysis/base-a02.md')
+        self.batch.settle(later_ref['lease'], 'analysis', analyst['version'], 'valid', evidence)
+        version = self.batch.handoff('READOUT', 'analysis', analyst['version'], evidence,
+                                     lease=later_ref['lease'])['version']
+        self.assertNotIn(later_ref['lease'], context(self.batch, role='execute', lease=first['lease']))
+
+        slot = self.batch.assign('READOUT', 'execute', 'exec-new', version, stage='explore',
+                                 comparison='fast', prior_lease=first['lease'], task='区分缓存瓶颈')
+        start = hook(first_event, self.root)['hookSpecificOutput']['additionalContext']
+        self.assertIn('explore-required', start)
+        self.assertIn('区分缓存瓶颈', start)
+        self.assertIn('analysis/fast-a01.md', start)
+        retry = self.batch.claim('fast', node, 'exec-new', slot['version'], {'gpu_idle': True, 'free_bytes': 1000},
+                                 self.batch.capacity_snapshot(node), rerun=True)
+        self.assertEqual(retry['reference_lease'], later_ref['lease'])
+        event = {'hook_event_name': 'SessionStart', 'source': 'compact', 'session_id': 'exec-new'}
+        resume = hook(event, self.root)['hookSpecificOutput']['additionalContext']
+        for item in (first['lease'], retry['lease'], later_ref['lease'], 'resume-required',
+                     'explore-required', 'analysis/fast-a01.md', 'reconcile'):
+            self.assertIn(item, resume)
+        self.assertNotIn('execution/fast-a01/finished.md', resume)
+        self.batch.observe(retry['lease'], [{'lease': retry['lease'], 'seq': 1, 'kind': 'finished'}])
+        self.batch.handoff('READOUT', 'exec-new', slot['version'], self.handoff('execution/fast-a02/finished.md'),
+                           lease=retry['lease'], stage='finished')
+        self.assertIn('写入权已转交', context(self.batch, session='exec-new'))
+        self.batch.bind_archive('archivist', lease=first['lease'])
+        archive_context = context(self.batch, session='archivist')
+        for item in ('archive-required', first['lease'], 'execution/fast-a01/finished.md', '归档回执　未登记'):
+            self.assertIn(item, archive_context)
+        self.assertNotIn('execution/fast-a02/finished.md', archive_context)

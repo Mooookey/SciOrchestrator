@@ -5,6 +5,8 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 
+from reading import BATCH_ROLES, FAMILY_ROLES, document, validate_reading
+
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -20,7 +22,11 @@ def plan_digest(entry):
     return contents.hexdigest()
 
 
-def inputs(directory, binding):
+def has_reading(matrix):
+    return 'reading' in matrix or any('reading' in family for family in matrix['families'])
+
+
+def inputs(directory, binding, *, require_reading=False):
     def path(key):
         value = Path(binding[key])
         return (directory / value).resolve()
@@ -34,6 +40,14 @@ def inputs(directory, binding):
     config_path, matrix_path = path('config'), path('matrix')
     config = json.loads(config_path.read_text(encoding='utf-8-sig'))
     matrix = json.loads(matrix_path.read_text(encoding='utf-8-sig'))
+    indexed = require_reading or has_reading(matrix)
+    if indexed:
+        root = plan.parent
+        require('plans' in (part.casefold() for part in root.parts)
+                and root != directory and root not in directory.parents and directory not in root.parents,
+                'plan_ref must point into a separate external plans directory')
+        require(plan.suffix == '.md', 'plan_ref must be a Markdown file')
+        validate_reading(root, matrix.get('reading', {}), BATCH_ROLES, 'matrix.reading', False)
     require(re.fullmatch('[a-f0-9]{40}', binding['baseline']), 'Set baseline to the full Git SHA')
     require(re.fullmatch(r'[\w-]+', binding['scene']), 'Invalid scene slug')
     for key in ('poses_sha256', 'point_cloud_sha256'):
@@ -62,8 +76,14 @@ def inputs(directory, binding):
         require(isinstance(items, list) and all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', i) for i in items)
                 and len(set(items)) == len(items) and type(allowance) is int
                 and (allowance >= len(items) if items else allowance == 0), f'Invalid items or allowance: {exp}')
-        card = (plan.parent / family['plan'].split('#', 1)[0]).resolve()
-        require(card.is_relative_to(plan.parent) and card.is_file(), f'Missing scientific plan section: {exp}')
+        if indexed:
+            location = f'matrix.families[{exp}]'
+            card = document(plan.parent, family['plan'], f'{location}.plan')
+            validate_reading(plan.parent, family.get('reading', {}), FAMILY_ROLES,
+                             f'{location}.reading', bool(items))
+        else:
+            card = (plan.parent / family['plan'].split('#', 1)[0]).resolve()
+            require(card.is_relative_to(plan.parent) and card.is_file(), f'Missing scientific plan section: {exp}')
         known.add(exp)
         rows.append(((exp, folder, str(card), allowance), items))
     dependencies = {family['id']: set(family.get('depends_on', [])) for family in matrix['families']}

@@ -8,7 +8,8 @@ import re
 import sqlite3
 from uuid import uuid4
 
-from batch_inputs import digest, inputs
+from batch_inputs import digest, has_reading, inputs
+from reading import FAMILY_ROLES, ROLES as CONTEXT_ROLES, reading_for, validate_context_stage
 
 
 class StateError(ValueError):
@@ -21,8 +22,11 @@ class CapacityChanged(StateError):
 
 ACTIVE = ('leased', 'running', 'unknown')
 TERMINAL = ('finished', 'failed', 'evaluation_needed')
-ROLES = ('code', 'review', 'execute', 'analysis')
+ROLES = FAMILY_ROLES
 BASELINE = 'f87f6daf05268377b2b9f57c7aaac6eff4c3abfe'
+SESSION_CONTEXT_SCHEMA = """CREATE TABLE IF NOT EXISTS session_context (
+    session TEXT PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE, scope TEXT NOT NULL
+);"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS family (
@@ -62,7 +66,7 @@ CREATE TABLE IF NOT EXISTS stage_handoff (
     exp TEXT REFERENCES family, stage TEXT, subject TEXT, path TEXT NOT NULL,
     PRIMARY KEY(exp,stage,subject)
 );
-"""
+""" + SESSION_CONTEXT_SCHEMA
 
 
 def encode(value):
@@ -132,7 +136,8 @@ class Batch:
             raise StateError('Binding batch or baseline differs from the execution specification')
         timestamp_id(binding['batch'])
         if modern:
-            _, matrix, imported, config_hash, matrix_hash = inputs(self.directory, binding)
+            _, matrix, imported, config_hash, matrix_hash = inputs(
+                self.directory, binding, require_reading=not self.path.is_file())
         else:
             for field in ('plan', 'config'):
                 if not (self.directory / binding[field]).is_file():
@@ -162,6 +167,8 @@ class Batch:
                     ('plan_sections', encode({f['id']: f['plan'] for f in matrix['families']})),
                     ('power', encode({'target': None, 'nodes': {}})),
                 ])
+                if has_reading(matrix):
+                    db.execute("INSERT INTO meta VALUES ('reading_matrix',?)", (encode(matrix),))
             for fields, items in imported:
                 db.execute('INSERT INTO family(exp,folder,card,allowance) VALUES (?,?,?,?)', fields)
                 db.executemany('INSERT INTO item(exp,id) VALUES (?,?)', [(fields[0], item) for item in items])
@@ -193,9 +200,18 @@ class Batch:
             db.execute("UPDATE meta SET value=? WHERE key='binding'", (encode(binding),))
             return binding
 
+    @staticmethod
+    def optional_meta(db, key):
+        row = db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def binding(self):
         with self.db(True) as db:
             return self.meta(db, 'binding')
+
+    def reading_matrix(self):
+        with self.db(True) as db:
+            return self.optional_meta(db, 'reading_matrix')
 
     def evidence(self, name):
         path = (self.directory / name).resolve()
@@ -235,7 +251,8 @@ class Batch:
             if db.execute('SELECT role FROM session WHERE id=?', (session,)).fetchone()['role'] != 'root':
                 raise StateError('This session has a different role')
 
-    def assign(self, exp, role, session, version):
+    def assign(self, exp, role, session, version, stage='dispatch', lease=None,
+               commit=None, comparison=None, prior_lease=None, task=None):
         if role not in ROLES or not session:
             raise StateError('Invalid family role or session')
         with self.write() as db:
@@ -245,14 +262,46 @@ class Batch:
             existing = db.execute('SELECT exp,role FROM session WHERE id=?', (session,)).fetchone()
             if existing and tuple(existing) != (exp, role):
                 raise StateError('Use a fresh session for a different family or role')
+            validate_context_stage(role, stage)
+            self.context_selection(db, exp, lease, commit, comparison, prior_lease)
+            if task is not None and (not isinstance(task, str) or not task.strip()):
+                raise StateError('Context task must be a nonempty string')
             db.execute('INSERT OR IGNORE INTO session VALUES (?,?,?)', (session, exp, role))
+            self.save_context_scope(db, session, stage=stage, lease=lease, commit=commit,
+                                    comparison=comparison, prior_lease=prior_lease, task=task)
             db.execute('UPDATE family SET owner=?,role=?,version=version+1 WHERE exp=?', (session, role, exp))
             return dict(self.family(db, exp))
 
-    def bind_archive(self, session):
+    def bind_archive(self, session, lease=None):
+        if not session:
+            raise StateError('Archive session is required')
         with self.write() as db:
+            if lease:
+                self.attempt(db, lease)
             db.execute("DELETE FROM session WHERE role='archive'")
             db.execute("INSERT INTO session VALUES (?,NULL,'archive')", (session,))
+            self.save_context_scope(db, session, lease=lease)
+
+    @staticmethod
+    def context_scope(db, session):
+        if not session or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='session_context'").fetchone():
+            return {}
+        row = db.execute('SELECT scope FROM session_context WHERE session=?', (session,)).fetchone()
+        return json.loads(row['scope']) if row else {}
+
+    @staticmethod
+    def save_context_scope(db, session, **scope):
+        db.execute(SESSION_CONTEXT_SCHEMA)
+        db.execute('INSERT OR REPLACE INTO session_context VALUES (?,?)',
+                   (session, encode({key: value for key, value in scope.items() if value is not None})))
+
+    def save_claim_scope(self, db, session, request):
+        scope = self.context_scope(db, session)
+        scope.update({field: request[field] for field in ('lease', 'comparison', 'commit')})
+        if scope.get('prior_lease') == request['lease']:
+            scope.pop('prior_lease')
+        self.save_context_scope(db, session, **scope)
 
     @staticmethod
     def attempt_subject(attempt):
@@ -532,11 +581,13 @@ class Batch:
             for dependency in spec.get('depends_on', []):
                 if not self.comparison(db, dependency)['valid']:
                     raise StateError(f'Required comparison {dependency} has no valid evidence')
-            if cmp['reference'] and not db.execute(
-                    """SELECT 1 FROM comparison c JOIN attempt a ON c.id=a.comparison
-                       WHERE c.id=? AND a.node=? AND a.verdict='valid'""",
-                    (cmp['reference'], node)).fetchone():
-                raise StateError('Matching reference must be validated on the selected node')
+            reference = None
+            if cmp['reference']:
+                reference = db.execute(
+                    """SELECT lease FROM attempt WHERE comparison=? AND node=? AND verdict='valid'
+                       ORDER BY number DESC LIMIT 1""", (cmp['reference'], node)).fetchone()
+                if not reference:
+                    raise StateError('Matching reference must be validated on the selected node')
             if retry_evaluation:
                 attempt = self.attempt(db, retry_evaluation)
                 if (attempt['comparison'], attempt['node'], attempt['phase'], attempt['verdict']) != (
@@ -593,7 +644,9 @@ class Batch:
                 db.execute('UPDATE comparison SET reserved=1 WHERE id=?', (identifier,))
             if retry_evaluation:
                 db.execute("UPDATE attempt SET phase='leased' WHERE lease=?", (retry_evaluation,))
-                return {**json.loads(attempt['request']), 'retry_evaluation': True}
+                request = json.loads(attempt['request'])
+                self.save_claim_scope(db, session, request)
+                return {**request, 'retry_evaluation': True}
             number = db.execute('SELECT coalesce(max(number),0)+1 FROM attempt WHERE comparison=?',
                                 (identifier,)).fetchone()[0]
             lease = uuid4().hex
@@ -608,6 +661,8 @@ class Batch:
             if modern:
                 request.update(archive_mode='drive', folder=family['folder'], scene=binding['scene'],
                                seed=binding['seed'], scene_root=binding['scene_root'])
+                if reference:
+                    request['reference_lease'] = reference['lease']
             else:
                 request['gpu'] = configured['gpu']
             if resume_failed is not None:
@@ -624,6 +679,7 @@ class Batch:
                 request['resume_relative'] = previous['relative']
             db.execute("""INSERT INTO attempt(comparison,number,node,lease,phase,request)
                           VALUES (?,?,?,?,?,?)""", (identifier, number, node, lease, 'leased', encode(request)))
+            self.save_claim_scope(db, session, request)
             return request
 
     def observe(self, lease, events, reachable=True, runner_status=None):
@@ -854,45 +910,125 @@ class Batch:
                     'blocked': [dict(row) for row in db.execute('SELECT * FROM node_block')],
                     'families': families, 'attempts': attempts}
 
-    def context(self, session=None, exp=None, role=None, lease=None, commit=None):
+    def context_selection(self, db, exp, lease, commit, comparison, prior_lease):
+        attempt = self.attempt(db, lease) if lease else None
+        prior = self.attempt(db, prior_lease) if prior_lease else None
+        if prior_lease and prior_lease == lease:
+            raise StateError('Prior lease must differ from the current lease')
+        if attempt:
+            if comparison and comparison != attempt['comparison']:
+                raise StateError('Context lease belongs to a different comparison')
+            comparison = attempt['comparison']
+        cmp = self.comparison(db, comparison) if comparison else None
+        prior_exp = self.comparison(db, prior['comparison'])['exp'] if prior else None
+        families = {value for value in (exp, cmp['exp'] if cmp else None, prior_exp) if value is not None}
+        if len(families) > 1:
+            raise StateError('Context lease or comparison belongs to a different family')
+        selected_exp = next(iter(families), None)
+        family = dict(self.family(db, selected_exp)) if selected_exp else None
+        request = json.loads((attempt if attempt else cmp)['request']) if cmp else {}
+        if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r'[a-f0-9]{40}', commit)):
+            raise StateError('Context commit requires the full Git SHA')
+        if commit and request and commit != request['commit']:
+            raise StateError('Context commit differs from the selected lease or comparison')
+        return family, attempt, prior, cmp, request, request.get('commit', commit)
+
+    def context_handoffs(self, db, exp, commit=None, attempt=None):
+        by_stage = {}
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='stage_handoff'").fetchone():
+            return by_stage
+        scopes = []
+        if commit:
+            scopes.append((commit, ('implementation', 'review', 'approved')))
+        if attempt:
+            scopes.append((self.attempt_subject(attempt), ('start', 'finished', 'analysis', 'archive')))
+        elif not commit:
+            scopes.append(('family', ('analysis',)))
+        for subject, stages in scopes:
+            markers = ','.join('?' for _ in stages)
+            for row in db.execute(
+                    f'SELECT stage,subject,path FROM stage_handoff WHERE exp=? AND subject=? AND stage IN ({markers})',
+                    (exp, subject, *stages)):
+                by_stage[row['stage']] = dict(row)
+        return by_stage
+
+    def context_attempt(self, db, attempt):
+        request = json.loads(attempt['request'])
+        node = self.node(db, attempt['node'])
+        archive = db.execute("""SELECT q.id,q.facts,q.receipt,r.finished AS reclaimed
+            FROM attempt a LEFT JOIN archive q ON q.comparison=a.comparison AND q.number=a.number
+            LEFT JOIN reclaim r ON r.lease=a.lease WHERE a.lease=?""", (attempt['lease'],)).fetchone()
+        return {key: attempt[key] for key in ('lease', 'phase', 'verdict', 'node', 'comparison', 'evidence', 'number')} | {
+            'request': request, 'result': json.loads(attempt['result']) if attempt['result'] else {},
+            'root': str(self.run_root(db, attempt)), 'route': node['route'],
+            'config_path': str(PurePosixPath(node['root'], 'tasks', attempt['lease'], 'config.yaml')),
+            'checkout': str(PurePosixPath(node['root'], 'worktrees', self.comparison(db, attempt['comparison'])['exp'])),
+            'package': json.loads(archive['facts']) if archive['id'] else None,
+            'receipt': json.loads(archive['receipt']) if archive['receipt'] else None,
+            'reclaimed': archive['reclaimed'],
+        }
+
+    def context(self, session=None, exp=None, role=None, lease=None, commit=None, stage=None,
+                comparison=None, prior_lease=None, task=None):
         with self.db(True) as db:
+            db.execute('BEGIN')
             if self.meta(db, 'closed'):
                 return None
-            row = (db.execute('SELECT * FROM session WHERE id=?', (session,)).fetchone()
-                   if session else {'role': role, 'exp': exp})
-            if not row:
-                return None
-            if row['role'] == 'root' or row['role'] == 'archive' and not lease:
-                return dict(row)
-            explicit = self.attempt(db, lease) if lease else None
-            selected_exp = row['exp']
-            if explicit:
-                actual_exp = self.comparison(db, explicit['comparison'])['exp']
-                if selected_exp and selected_exp != actual_exp:
-                    raise StateError('Context lease belongs to a different family')
-                selected_exp = actual_exp
-            family = dict(self.family(db, selected_exp))
-            attempt = explicit or db.execute("""SELECT a.lease,a.phase,a.request FROM attempt a
-                    JOIN comparison c ON c.id=a.comparison WHERE c.exp=? ORDER BY a.rowid DESC LIMIT 1""",
-                                 (selected_exp,)).fetchone()
-            extra = {}
-            if 'plan_ref' in self.meta(db, 'binding'):
-                handoffs = {}
-                for record in db.execute('SELECT stage,subject,path FROM stage_handoff WHERE exp=? ORDER BY rowid',
-                                         (selected_exp,)):
-                    stage = record['stage']
-                    if stage in ('start', 'finished', 'analysis', 'archive') and attempt and (
-                            record['subject'] != self.attempt_subject(attempt) and record['subject'] != 'family'):
-                        continue
-                    if stage in ('implementation', 'review', 'approved') and commit and record['subject'] != commit:
-                        continue
-                    handoffs[record['stage']] = {'subject': record['subject'], 'path': record['path']}
-                used, reserved = self.budget(db, selected_exp)
-                extra = {'handoffs': handoffs, 'used': used, 'reserved': reserved,
-                         'plan_section': self.meta(db, 'plan_sections')[selected_exp],
-                         'pending': sorted(self.pending_items(db, selected_exp))}
-            return {**dict(row), **family, **extra, 'role': row['role'], 'current': not session or family['owner'] == session,
-                    'latest_attempt': {key: attempt[key] for key in ('lease', 'phase')} if attempt else None}
+            if session:
+                row = db.execute('SELECT * FROM session WHERE id=?', (session,)).fetchone()
+                if not row:
+                    return None
+                if (role and role != row['role']) or (exp and row['exp'] and exp != row['exp']):
+                    raise StateError('Context role or family differs from the registered session')
+                role, exp = row['role'], row['exp'] or exp
+            if role not in CONTEXT_ROLES:
+                raise StateError('Provide a registered session or a known context role')
+            stored = self.context_scope(db, session)
+            selectors = {'lease': lease, 'commit': commit, 'comparison': comparison, 'prior_lease': prior_lease}
+            for key, value in selectors.items():
+                if value is None:
+                    selectors[key] = stored.get(key)
+                elif key in stored and stored[key] != value:
+                    raise StateError(f'Context {key} differs from the registered session scope')
+            assignment_stage = stored.get('stage', 'dispatch')
+            stage = stage or assignment_stage
+            validate_context_stage(role, stage)
+            task = task if task is not None else stored.get('task')
+            if task is not None and (not isinstance(task, str) or not task.strip()):
+                raise StateError('Context task must be a nonempty string')
+            family, attempt, prior, cmp, request, commit = self.context_selection(db, exp, **selectors)
+            if not family and role in FAMILY_ROLES:
+                raise StateError('Provide a family, comparison or lease for this role')
+            binding = self.meta(db, 'binding')
+            matrix = self.optional_meta(db, 'reading_matrix')
+            focus = {'role': role, 'stage': stage, 'task': task, 'session': session, 'family': family,
+                     'binding': binding, 'indexed': matrix is not None, 'commit': commit,
+                     'comparison': dict(cmp) if cmp else None, 'request': request,
+                     'attempt': self.context_attempt(db, attempt) if attempt else None,
+                     'prior': self.context_attempt(db, prior) if prior else None,
+                     'reference': None, 'handoffs': {}, 'reading': [], 'current': True}
+            row = next((item for item in (matrix or {}).get('families', ())
+                        if family and item['id'] == family['exp']), None)
+            focus['assignment_stage'] = assignment_stage
+            focus['reading'] = reading_for(matrix, role, stage, row)
+            if stage == 'resume' and assignment_stage != stage:
+                for item in reading_for(matrix, role, assignment_stage, row):
+                    if item not in focus['reading']:
+                        focus['reading'].append(item)
+            if not family:
+                return focus
+            exp = family['exp']
+            used, reserved = self.budget(db, exp)
+            focus.update(current=not session or role not in FAMILY_ROLES or family['owner'] == session,
+                         used=used, reserved=reserved, pending=sorted(self.pending_items(db, exp)),
+                         plan_section=(self.optional_meta(db, 'plan_sections') or {}).get(exp),
+                         handoffs=self.context_handoffs(db, exp, commit, attempt))
+            if prior:
+                focus['prior']['handoffs'] = self.context_handoffs(db, exp, None, prior)
+            if reference := request.get('reference_lease'):
+                focus['reference'] = self.context_attempt(db, self.attempt(db, reference))
+            return focus
+
     def begin_power(self, target):
         with self.write() as db:
             if 'plan_ref' not in self.meta(db, 'binding'):

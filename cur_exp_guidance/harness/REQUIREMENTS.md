@@ -1,15 +1,68 @@
 # HER-GF 批次开工清单
 
-修订日期　2026-12-08（北京时间）
+修订日期　2026-12-09（北京时间）
 
 可选飞书通知。在 Windows 上从本批调度对话运行 `./tools/codex-notify/start.ps1`，配置和关闭见[飞书通知说明](../../tools/codex-notify/README.md)。
 
-新批次目录在 Research 工作区的 `docs/agent/cloud/project/HER-GF/experiments/<北京时间批次>`。可参照同级历史批次 `20261128-204303` 内的 `binding.json` 和 `config.json` 准备输入。
+新批次的状态、生成索引和运行交接保存在 `docs/agent/cloud/project/HER-GF/experiments/<北京时间批次>`。科学方案独立放在指定的外部 `plans` 目录，例如 `F:/Research/plans/HER-GF/<方案>/README.md`。该方案入口同层的 Markdown 作为一个冻结版本。历史阅读单可参照 `20261128-204303` 内的 `guidance/harness`。
 
-- `binding.json` 填 `batch`、`plan_ref`、`plan_sha256`、`config`、`matrix`、`baseline`、`source_remote`、`scene`、`scene_root`、`seed`、`input`、`evaluation`、`quark_root` 和两个 `nodes`。文件路径可相对批次目录。 `input` 至少含相机和点云 SHA-256。方案摘要覆盖入口目录内的 Markdown。
-- 执行矩阵用 `{"families":[{"id":"EXP01","folder":"EXP01_shared_autograd","plan":"EXP01_shared_autograd/README.md#派生实验","items":["A1"],"allowance":2,"depends_on":[]}]}`。`plan` 相对科学 Plan 入口目录。待指令族用空 `items` 和零额度。依赖指必须先覆盖的获准实验族。
+- `binding.json` 填 `batch`、`plan_ref`、`plan_sha256`、`config`、`matrix`、`baseline`、`source_remote`、`scene`、`scene_root`、`seed`、`input`、`evaluation`、`quark_root` 和两个 `nodes`。`plan_ref` 指向外部方案入口，可写绝对路径或相对批次目录的路径。`input` 至少含相机和点云 SHA-256。
+- 按下方示例填 `matrix.json`。待指令族用空 `items` 和零额度。依赖填写必须先覆盖的获准实验族。
 - 每台节点需填 `id`（SSH host alias）、`route`、`console_instance`、`repository`、`root`、`runner`、`runner_sha256`、`python`、`outbox`、`transfer_state`、`transfer_instance`、`transfer_config`、`enabled: true` 和字节预算 `expected_bytes`、`package_bytes`、`reserve_bytes`。用批次独立的 `root`。将 [runner.py](../../tools/harness/runner.py) 通过 research MCP 部署到两台绑定的脚本路径，填该文件的 SHA-256。复用已工作的 Linux Python 和源码环境。GPU 资源由 runner 实测。
 - 在夸克 `<quark_root>/<batch>` 预建批次目录。在本机 ResearchTransfer 为两台各建 `archive_mode: "drive"` 配置和独立运行目录。可在 `init` 时传 `--archive-mode drive`。配置的 `ssh_host`、`console_instance`、源队列和 outbox 与批次绑定对应。以有部署权限的连接准备源队列工具，再启动 `worker --peer-config <第二台配置>`。沿用专用受限密钥时，其 forced command 也要指到新版 `ssh_entry.py` 和本批来源队列。凭证入口及恢复见[归档指南](services/回传与归档.md)。
 - 两台的统一工具根为 `/root/autodl-tmp/SciOrchestrator`。绑定使用 `tools/harness/runner.py` 和 `tools/research-transfer/transfer.py`，用实际 runner 文件计算 SHA-256。统一根下的 `.sci-orchestrator-revision` 对应源码仓库提交。
-- 用 `preflight` 检查 `{"binding": <binding.json 内容>}`。修复网盘检查后可带 `"retry":true` 重试。首开 `open` 自动检查。节点预算包含一次运行新增输出、封包、源端读回暂存和余量。在跑时仍按实测空间领单。
+- 先用 `render-index` 预览已填好的[索引模板](INDEX.md)，核对方案章节、授权项、依赖及各角色的必读材料。再用 `preflight` 检查 `{"binding": <binding.json 内容>}`。修复网盘检查后可带 `"retry":true` 重试。首开 `open` 自动检查并生成批次 `INDEX.md`。节点预算包含一次运行新增输出、封包、源端读回暂存和余量。在跑时仍按实测空间领单。
+
+## 填写阅读索引
+
+下例用一个获准族展示必填结构。将示例文件、章节和符号换成实际材料。文档路径相对科学方案入口目录，可以用 `#章节` 精确定位；省略章节表示读全文。源码路径相对模型 Git 仓库，填写实际符号。`scope` 可注明必读小节、例外规则或阅读目的。
+
+```json
+{
+  "reading": {
+    "root": {"always": [{"doc": "README.md#授权"}]},
+    "archive": {"always": [{"doc": "README.md#归档要求"}]}
+  },
+  "families": [
+    {
+      "id": "EXP01",
+      "folder": "EXP01_shared_autograd",
+      "plan": "EXP01/README.md#派生实验",
+      "items": ["A1"],
+      "allowance": 2,
+      "depends_on": [],
+      "reading": {
+        "code": {"always": [
+          {"doc": "EXP01/算法规格说明书.md"},
+          {"source": "hergf/model/state.py", "symbol": "PointStore"}
+        ]},
+        "review": {"always": [
+          {"doc": "EXP01/概要设计说明书.md#接口契约", "scope": "核对实际触发路径和兼容边界"}
+        ]},
+        "execute": {
+          "always": [{"doc": "EXP01/README.md#测量口径"}],
+          "next": [{"doc": "EXP01/README.md#下一轮候选"}],
+          "explore": [{"doc": "EXP01/README.md#派生实验"}]
+        },
+        "analysis": {"always": [
+          {"doc": "EXP01/README.md#有效证据", "scope": "核对参考、分母和选模条件"}
+        ]}
+      }
+    }
+  ]
+}
+```
+
+每个获准族的四个角色都须填写非空 `always`。可追加 `dispatch`、`next`、`resume`、`explore` 阶段材料。主调度和归档的框架必读内容由 Harness 提供，矩阵可在顶层 `reading` 中追加本批材料。开批前按下例计算摘要并预览；批次索引由 `open` 生成。
+
+```powershell
+$cli = 'F:/Research/tools/harness/harness.py'
+$batch = '<北京时间批次>'
+$plan = '<外部 plans 中的方案 README.md 路径>'
+$binding = "<批次目录>/binding.json"
+python -B $cli --input $plan plan-digest
+# 将上一步输出写入 binding.json 的 plan_sha256。
+python -B $cli --batch $batch --input $binding render-index
+python -B $cli --batch $batch --input $binding open
+```
 

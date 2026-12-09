@@ -16,6 +16,8 @@ from tempfile import NamedTemporaryFile
 
 import archive
 from batch_inputs import inputs, plan_digest
+from dispatch_context import render_context
+from reading import render_index
 from remote import RemoteError, Route
 from state import Batch, CapacityChanged, StateError, encode, timestamp_id
 
@@ -25,8 +27,6 @@ DEFAULT_RESEARCH = FRAMEWORK.parent if (FRAMEWORK / 'distribute.py').is_file() e
 RESEARCH = Path(os.environ.get('SCIORCHESTRATOR_RESEARCH_ROOT', DEFAULT_RESEARCH)).resolve()
 GUIDE = FRAMEWORK / 'cur_exp_guidance' / 'harness'
 BATCHES = RESEARCH / 'docs' / 'agent' / 'cloud' / 'project' / 'HER-GF' / 'experiments'
-GUIDES = {'root': '调度.md', 'code': '编码.md', 'review': '审查.md', 'execute': '执行.md',
-          'analysis': '分析.md', 'archive': '归档.md'}
 
 
 def node_for(binding, identifier=None):
@@ -288,74 +288,71 @@ def completion_index(batch):
     return target
 
 
-def context(batch, session=None, exp=None, role=None, lease=None, commit=None):
-    if not session and (role not in GUIDES or role not in ('root', 'archive') and not exp):
-        raise StateError('Provide session, or role and family')
-    current = batch.context(session, exp, role, lease, commit)
-    if current is None:
-        return None
-    binding = batch.binding()
-    lines = [f"HER-GF 批次 {binding['batch']}", f"角色: {current['role']}",
-             f"状态库: {batch.path}", f"计划: {(batch.directory / binding.get('plan_ref', binding.get('plan'))).resolve()}",
-             f"状态命令: python -B {Path(__file__)} --batch {binding['batch']} status",
-             f"角色指南: {GUIDE / 'agents' / GUIDES[current['role']]}",
-             f"驱动 Prompt: {GUIDE / 'prompts' / '实验驱动.md'}"]
-    if 'plan_ref' in binding:
-        lines.append(f"方案 SHA-256: {binding['plan_sha256']}")
-    if current['role'] == 'archive' and not current.get('exp'):
-        pending = [row for row in batch.status()['attempts'] if row['phase'] == 'finished'
-                   and row['reclaim_state'] not in ('released', 'retained')]
-        for row in pending[:8]:
-            lines.append(f"待归档或回收: {row['node']} {row['lease']} ({row['reclaim_state']})")
-    if current.get('exp'):
-        lines.extend([f"实验: {current['exp']}", f"执行单: {current['card']}",
-                      f"所有权版本: {current['version']}",
-                      f"当前所有者: {current['owner'] or '未分配'}"])
-        if current['handoff'] and 'handoffs' not in current:
-            lines.append(f"最近提交交接: {batch.directory / current['handoff']}")
-        if current['latest_attempt']:
-            attempt = current['latest_attempt']
-            lines.append(f"最近任务: {attempt['lease']} ({attempt['phase']})")
-        if 'handoffs' in current:
-            lines.append(f"方案入口及节: {current['plan_section']}")
-            lines.append(f"有效尝试 已用 {current['used']} / 预留 {current['reserved']} / 上限 {current['allowance']}")
-            lines.append(f"待覆盖项目: {', '.join(current['pending'])}")
-            for stage, handoff in current['handoffs'].items():
-                lines.append(f"{stage} ({handoff['subject']}): {batch.directory / handoff['path']}")
-            if current['role'] in ('code', 'review'):
-                lines.append((GUIDE / 'prompts' / '实现与审查.md').read_text(encoding='utf-8').strip())
-            if current['role'] in ('code', 'review', 'execute', 'analysis'):
-                lines.append((GUIDE / 'prompts' / '探索.md').read_text(encoding='utf-8').strip())
-        if not current['current'] and current['role'] != 'archive':
-            lines.append('此会话的写入权已转交，请交回主会话。')
-    return '\n'.join(lines)
+def context(batch, session=None, exp=None, role=None, lease=None, commit=None, stage=None,
+            comparison=None, prior_lease=None, task=None):
+    focus = batch.context(session=session, exp=exp, role=role, lease=lease, commit=commit,
+                          stage=stage, comparison=comparison, prior_lease=prior_lease, task=task)
+    if focus:
+        return render_context(batch, focus, GUIDE, RESEARCH, Path(__file__))
+    return None
 
 
 def hook(event, root=BATCHES):
     name = event.get('hook_event_name')
     if name == 'SessionStart' and event.get('source') in ('compact', 'resume'):
-        session = event.get('session_id')
+        session, stage = event.get('session_id'), 'resume'
     elif name == 'SubagentStart':
-        session = event.get('agent_id')
+        session, stage = event.get('agent_id'), None
     else:
         return None
     if not session:
         return None
     matches = []
     for path in root.glob('????????-??????/state.sqlite3'):
+        batch = Batch(path.parent)
         try:
-            result = context(Batch(path.parent), session)
+            focus = batch.context(session=session, stage=stage)
         except (OSError, ValueError, sqlite3.Error):
             continue
-        if result is not None:
-            matches.append(result)
+        if focus is None:
+            continue
+        try:
+            result = render_context(batch, focus, GUIDE, RESEARCH, Path(__file__))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            result = f'批次 {batch.directory.name} 上下文恢复失败。先交回主调度核对状态。\n{error}'
+        matches.append(result)
     if len(matches) == 1:
         return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': matches[0]}}
     return None
 
 
+def index_target(batch):
+    target = batch.directory / 'INDEX.md'
+    if target.is_symlink() or (target.exists() and not target.read_text(encoding='utf-8-sig').startswith(
+            '<!-- Generated by Harness render-index from matrix.json -->')):
+        raise StateError(f'Batch index is reserved for generated reading material: {target}')
+    return target
+
+
+def write_reading_index(batch, binding, matrix):
+    target = index_target(batch)
+    plan = (batch.directory / binding['plan_ref']).resolve()
+    if plan_digest(plan) != binding['plan_sha256']:
+        raise StateError('Scientific plan version differs from plan_sha256')
+    markdown = render_index(batch.directory, binding, matrix)
+    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=target.parent, delete=False) as out:
+        staged = Path(out.name)
+        try:
+            out.write(markdown)
+            out.close()
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+    return target
+
+
 def preflight(batch, binding, retry=False):
-    config, _, _, _, _ = inputs(batch.directory, binding)
+    config, _, _, _, _ = inputs(batch.directory, binding, require_reading=not batch.path.is_file())
     failures = {}
     observed = {}
 
@@ -444,13 +441,23 @@ def batch_power(batch, target, retry=False, seconds=10):
 
 
 def dispatch(batch, command, payload):
+    if command == 'render-index':
+        if payload['batch'] != batch.directory.name:
+            raise StateError('Binding batch differs from the requested batch')
+        _, matrix, _, _, _ = inputs(batch.directory, payload, require_reading=True)
+        return {'markdown': render_index(batch.directory, payload, matrix)}
     if command == 'open':
         if 'plan_ref' in payload and not batch.path.is_file():
+            index_target(batch)
             result = preflight(batch, payload)
             if not result['ready']:
                 raise StateError(encode(result))
-        batch.initialize(payload, GUIDE / 'experiments')
-        return {'batch': batch.directory.name, 'state': str(batch.path)}
+        historical_cards = batch.directory / 'guidance' / 'harness' / 'experiments'
+        batch.initialize(payload, historical_cards if historical_cards.is_dir() else GUIDE / 'experiments')
+        result = {'batch': batch.directory.name, 'state': str(batch.path)}
+        if matrix := batch.reading_matrix():
+            result['reading_index'] = str(write_reading_index(batch, payload, matrix))
+        return result
     if command == 'status':
         return batch.status(payload.get('exp'))
     if command == 'preflight':
@@ -520,7 +527,7 @@ def main():
     parser.add_argument('--batch')
     parser.add_argument('--input', type=Path, help='JSON payload from a file, or - for stdin')
     parser.add_argument('command', choices=(
-        'open', 'preflight', 'plan-digest', 'add-node', 'status', 'bind-root', 'bind-archive', 'archive-handoff',
+        'open', 'preflight', 'plan-digest', 'render-index', 'add-node', 'status', 'bind-root', 'bind-archive', 'archive-handoff',
         'assign', 'handoff', 'context', 'probe', 'provision', 'prepare', 'power',
         'claim', 'start', 'watch', 'reconcile', 'settle', 'coverage', 'block', 'submit-archive',
         'archive-wait', 'release', 'index', 'close', 'hook'))
@@ -542,7 +549,11 @@ def main():
             raw = (sys.stdin.buffer.read().decode('utf-8-sig') if str(args.input) == '-' else
                    args.input.read_text(encoding='utf-8-sig'))
             payload = json.loads(raw)
-        print(json.dumps(dispatch(batch, args.command, payload), ensure_ascii=True, indent=2))
+        result = dispatch(batch, args.command, payload)
+        if args.command == 'render-index':
+            sys.stdout.buffer.write(result['markdown'].encode('utf-8'))
+        else:
+            print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0
     except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         print(encode({'error': str(error)}), file=sys.stderr)
