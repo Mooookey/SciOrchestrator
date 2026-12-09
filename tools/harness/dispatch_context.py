@@ -126,6 +126,9 @@ def render_context(batch, focus, guide, research, cli):
     lines.append(f"固定基线　{binding['baseline']}")
     if focus['commit']:
         lines.append(f"实际提交　{focus['commit']}")
+    if revision := focus.get('revision'):
+        lines.extend([f"一次修订准入　首审 SHA {revision['of']}",
+                      f"原实现者验证记录　{revision['verification']}"])
     if attempt := focus['attempt']:
         req = attempt['request']
         lines.extend([f"本次租约　{attempt['lease']} · attempt {attempt['number']} · {attempt['phase']}",

@@ -157,6 +157,77 @@ class BatchV2(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'distinct id'):
             self.batch.initialize(self.binding, None)
 
+    def return_first_implementation(self):
+        owner = self.batch.assign('READOUT', 'code', 'original-code', 0)
+        returned = self.batch.handoff('READOUT', 'original-code', owner['version'],
+                                      self.handoff(f'implementation/{self.commit}.md'), commit=self.commit)
+        review = self.batch.assign('READOUT', 'review', 'review', returned['version'], commit=self.commit)
+        return self.batch.handoff('READOUT', 'review', review['version'],
+                                  self.handoff(f'review/{self.commit}.md'), commit=self.commit)['version']
+
+    def test_verified_revision_can_prepare_and_claim_without_reviewing_new_sha(self):
+        self.batch.initialize(self.binding, None)
+        with self.batch.write() as db:
+            db.execute('DROP TABLE implementation_delivery')
+        version = self.return_first_implementation()
+        corrected = '3' * 40
+        with self.assertRaisesRegex(StateError, 'no approved independent review'):
+            self.prepare('unverified', corrected)
+        owner = self.batch.assign('READOUT', 'code', 'original-code', version, commit=self.commit)
+        verification = 'Checked the requested shape and configuration cases; 6 passed.'
+        completed = self.batch.handoff(
+            'READOUT', 'original-code', owner['version'], self.handoff(f'implementation/{corrected}.md'),
+            commit=corrected, revision_of=self.commit, verification=verification)
+        self.prepare('base', self.baseline)
+        _, version = self.run_and_settle('base', completed['version'])
+        with patch('harness.Route') as route:
+            verify = route.return_value.__enter__.return_value.call
+            verify.return_value = {'config': self.config}
+            prepared = dispatch(self.batch, 'prepare', {
+                'identifier': 'fast', 'exp': 'READOUT', 'item': 'fast', 'reference': 'base',
+                'commit': corrected, 'variant': 'fast', 'config': self.config, 'node': 'host-a',
+            })
+            self.assertEqual(verify.call_args.args[1], 'verify')
+            self.assertEqual(verify.call_args.args[2]['commit'], corrected)
+        self.assertEqual(prepared['id'], 'fast')
+        owner = self.batch.assign('READOUT', 'execute', 'exec', version, comparison='fast')
+        run = self.batch.claim('fast', 'host-a', 'exec', owner['version'], {'gpu_idle': True, 'free_bytes': 1000},
+                               self.batch.capacity_snapshot('host-a'))
+        self.assertEqual(run['commit'], corrected)
+        rendered = context(self.batch, session='exec')
+        self.assertIn(self.commit, rendered)
+        self.assertIn(verification, rendered)
+        with self.batch.db(True) as db:
+            self.assertFalse(self.batch.has_stage_handoff(db, 'READOUT', 'review', corrected))
+            self.assertFalse(self.batch.has_stage_handoff(db, 'READOUT', 'approved', corrected))
+
+    def test_revision_requires_original_implementer_evidence_and_one_return(self):
+        self.batch.initialize(self.binding, None)
+        version = self.return_first_implementation()
+        corrected, another = '3' * 40, '4' * 40
+        path = self.handoff(f'implementation/{corrected}.md')
+        outsider = self.batch.assign('READOUT', 'code', 'different-code', version)
+        with self.assertRaisesRegex(StateError, 'original implementation session'):
+            self.batch.handoff('READOUT', 'different-code', outsider['version'], path,
+                               commit=corrected, revision_of=self.commit, verification='checks passed')
+        returned = self.batch.handoff('READOUT', 'different-code', outsider['version'],
+                                      self.handoff('implementation/' + '5' * 40 + '.md'), commit='5' * 40)
+        owner = self.batch.assign('READOUT', 'code', 'original-code', returned['version'])
+        with self.assertRaisesRegex(StateError, 'verification record'):
+            self.batch.handoff('READOUT', 'original-code', owner['version'], path,
+                               commit=corrected, revision_of=self.commit, verification='   ')
+        accepted = self.batch.handoff('READOUT', 'original-code', owner['version'], path,
+                                      commit=corrected, revision_of=self.commit, verification='checks passed')
+        owner = self.batch.assign('READOUT', 'code', 'original-code', accepted['version'])
+        for parent, error in ((self.commit, 'already has its one revision'),
+                              (corrected, 'requires a first review')):
+            with self.subTest(parent=parent), self.assertRaisesRegex(StateError, error):
+                self.batch.handoff('READOUT', 'original-code', owner['version'],
+                                   self.handoff(f'implementation/{another}.md'),
+                                   commit=another, revision_of=parent, verification='checks passed')
+        with self.assertRaisesRegex(StateError, 'no approved independent review'):
+            self.prepare('second-revision', another)
+
 
     def test_generated_index_and_context_share_role_material(self):
         preview = dispatch(self.batch, 'render-index', self.binding)['markdown']

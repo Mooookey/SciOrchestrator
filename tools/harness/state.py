@@ -27,6 +27,11 @@ BASELINE = 'f87f6daf05268377b2b9f57c7aaac6eff4c3abfe'
 SESSION_CONTEXT_SCHEMA = """CREATE TABLE IF NOT EXISTS session_context (
     session TEXT PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE, scope TEXT NOT NULL
 );"""
+IMPLEMENTATION_SCHEMA = """CREATE TABLE IF NOT EXISTS implementation_delivery (
+    exp TEXT NOT NULL REFERENCES family, sha TEXT NOT NULL, session TEXT NOT NULL REFERENCES session,
+    revision_of TEXT, verification TEXT, PRIMARY KEY(exp,sha), UNIQUE(exp,revision_of),
+    FOREIGN KEY(exp,revision_of) REFERENCES implementation_delivery(exp,sha)
+);"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS family (
@@ -66,7 +71,7 @@ CREATE TABLE IF NOT EXISTS stage_handoff (
     exp TEXT REFERENCES family, stage TEXT, subject TEXT, path TEXT NOT NULL,
     PRIMARY KEY(exp,stage,subject)
 );
-""" + SESSION_CONTEXT_SCHEMA
+""" + SESSION_CONTEXT_SCHEMA + IMPLEMENTATION_SCHEMA
 
 
 def encode(value):
@@ -318,15 +323,63 @@ class Batch:
         db.execute('INSERT OR REPLACE INTO stage_handoff VALUES (?,?,?,?)',
                    (family['exp'], stage, subject, path))
 
-    def handoff(self, exp, session, version, path, commit=None, lease=None, stage=None, approved=False):
+    @staticmethod
+    def has_stage_handoff(db, exp, stage, subject):
+        return db.execute('SELECT 1 FROM stage_handoff WHERE exp=? AND stage=? AND subject=?',
+                          (exp, stage, subject)).fetchone() is not None
+
+    @staticmethod
+    def implementation_delivery(db, exp, commit):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='implementation_delivery'").fetchone():
+            return None
+        return db.execute('SELECT * FROM implementation_delivery WHERE exp=? AND sha=?',
+                          (exp, commit)).fetchone()
+
+    def record_implementation(self, db, exp, commit, session, revision_of, verification):
+        db.execute(IMPLEMENTATION_SCHEMA)
+        existing = self.implementation_delivery(db, exp, commit)
+        if revision_of is None:
+            if existing and existing['revision_of'] and existing['session'] != session:
+                raise StateError('A revision belongs to its original implementation session')
+            db.execute('INSERT OR IGNORE INTO implementation_delivery(exp,sha,session) VALUES (?,?,?)',
+                       (exp, commit, session))
+            return
+        if not isinstance(revision_of, str) or not re.fullmatch(r'[a-f0-9]{40}', revision_of) or revision_of == commit:
+            raise StateError('Revision requires the full first-reviewed SHA and a different new SHA')
+        if not isinstance(verification, str) or not verification.strip():
+            raise StateError('Revision requires a verification record with the checks and results')
+        verification = verification.strip()
+        if existing:
+            if (existing['session'], existing['revision_of'], existing['verification']) == (
+                    session, revision_of, verification):
+                return
+            raise StateError('New SHA already has a different implementation delivery')
+        original = self.implementation_delivery(db, exp, revision_of)
+        if not original or original['session'] != session:
+            raise StateError('Revision must be delivered by the original implementation session')
+        if (original['revision_of'] or not self.has_stage_handoff(db, exp, 'review', revision_of)
+                or self.has_stage_handoff(db, exp, 'approved', revision_of)):
+            raise StateError('Revision requires a first review that returned the original SHA')
+        if db.execute('SELECT 1 FROM implementation_delivery WHERE exp=? AND revision_of=?',
+                      (exp, revision_of)).fetchone():
+            raise StateError('The first-reviewed SHA already has its one revision')
+        db.execute('INSERT INTO implementation_delivery VALUES (?,?,?,?,?)',
+                   (exp, commit, session, revision_of, verification))
+
+    def handoff(self, exp, session, version, path, commit=None, lease=None, stage=None, approved=False,
+                revision_of=None, verification=None):
         path = self.evidence(path)
         with self.write() as db:
             family = self.family(db, exp)
-            self.current(family, session, version, family['role'])
-            if 'plan_ref' in self.meta(db, 'binding'):
-                role = family['role']
+            role = family['role']
+            self.current(family, session, version, role)
+            modern = 'plan_ref' in self.meta(db, 'binding')
+            if (revision_of is not None or verification is not None) and (
+                    not modern or role != 'code' or revision_of is None):
+                raise StateError('Revision fields belong to a code handoff with revision_of')
+            if modern:
                 if role in ('code', 'review'):
-                    if not re.fullmatch(r'[a-f0-9]{40}', commit or ''):
+                    if not isinstance(commit, str) or not re.fullmatch(r'[a-f0-9]{40}', commit):
                         raise StateError('Handoff requires the full commit SHA')
                     stage, subject = ('implementation' if role == 'code' else 'review'), commit
                 elif role == 'analysis' and not lease:
@@ -344,10 +397,10 @@ class Batch:
                         stage = 'analysis'
                     subject = self.attempt_subject(attempt)
                 self.save_handoff(db, family, stage, subject, path)
+                if role == 'code':
+                    self.record_implementation(db, exp, commit, session, revision_of, verification)
                 if approved:
-                    if role != 'review' or not db.execute(
-                            "SELECT 1 FROM stage_handoff WHERE exp=? AND stage='implementation' AND subject=?",
-                            (exp, commit)).fetchone():
+                    if role != 'review' or not self.has_stage_handoff(db, exp, 'implementation', commit):
                         raise StateError('Approval requires the independent review role and implementation handoff')
                     db.execute("INSERT OR REPLACE INTO stage_handoff VALUES (?,'approved',?,?)",
                                (exp, commit, path))
@@ -408,10 +461,10 @@ class Batch:
             if 'plan_ref' in current_binding:
                 if digest(self.directory / current_binding['config']) != self.meta(db, 'input_hashes')[0]:
                     raise StateError('Frozen batch config changed')
-                if commit != current_binding['baseline'] and not db.execute(
-                        "SELECT 1 FROM stage_handoff WHERE exp=? AND stage='approved' AND subject=?",
-                        (exp, commit)).fetchone():
-                    raise StateError('Commit has no approved independent review')
+                if commit != current_binding['baseline'] and not self.has_stage_handoff(db, exp, 'approved', commit):
+                    delivery = self.implementation_delivery(db, exp, commit)
+                    if not delivery or not delivery['revision_of'] or not delivery['verification']:
+                        raise StateError('Commit has no approved independent review or verified one-time revision')
             self.ensure_comparison_nodes(db, current_binding)
             if node is None:
                 enabled = [entry['id'] for entry in current_binding['nodes'] if entry['enabled']]
@@ -1023,6 +1076,8 @@ class Batch:
                          used=used, reserved=reserved, pending=sorted(self.pending_items(db, exp)),
                          plan_section=(self.optional_meta(db, 'plan_sections') or {}).get(exp),
                          handoffs=self.context_handoffs(db, exp, commit, attempt))
+            if commit and (delivery := self.implementation_delivery(db, exp, commit)) and delivery['revision_of']:
+                focus['revision'] = {'of': delivery['revision_of'], 'verification': delivery['verification']}
             if prior:
                 focus['prior']['handoffs'] = self.context_handoffs(db, exp, None, prior)
             if reference := request.get('reference_lease'):
