@@ -208,8 +208,12 @@ def submit_archive(batch, lease):
         if receipt:
             return receipt
     else:
+        binding = batch.binding()
+        group = binding.get('group')
+        reference = group and binding['batch'] == group['batches'][0] and row['comparison'] == group['reference']
         with Route(node['route']) as route:
-            facts = archive.package_facts(route.call(node, 'seal', {'lease': lease}, timeout=480), node)
+            facts = archive.package_facts(route.call(node, 'seal', {'lease': lease, 'reference': bool(reference)},
+                                                     timeout=480), node)
         batch.archive(lease, facts)
     archive.submit(node, facts)
     return facts

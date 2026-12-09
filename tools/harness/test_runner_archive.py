@@ -34,6 +34,49 @@ class RunnerArchive(unittest.TestCase):
             self.assertEqual(manifest['gpu'], 0)
             self.assertNotIn('gpu', spec)
 
+    def test_recovered_reference_keeps_committed_prefix_and_replay(self):
+        with TemporaryDirectory(prefix='hergf-reference-test-') as tmp:
+            root = Path(tmp)
+            runner = Runner(SimpleNamespace(root=root, repository=root, outbox=root))
+            relative = '20261209-145344/family/scenes/synthetic/b0-a01'
+            lease = 'a' * 32
+            parent_spec = {'lease': lease, 'batch': '20261209-145344', 'exp': 'E17', 'folder': 'family',
+                           'scene': 'synthetic', 'variant': 'b0', 'attempt': 1, 'relative': relative,
+                           'comparison': 'B0', 'commit': 'b' * 40, 'config': {},
+                           'input': {'observation_digest': 'c' * 64}}
+            spec = {**parent_spec, 'lease': 'd' * 32, 'attempt': 2, 'relative': relative[:-1] + '2',
+                    'resume_relative': relative, 'resume_lease': lease}
+            parent, output = runner.output(parent_spec), runner.output(spec)
+            (parent / 'replay').mkdir(parents=True)
+            output.mkdir(parents=True)
+            task = runner.task(lease)
+            task.mkdir(parents=True)
+            atomic(task / 'spec.json', parent_spec)
+            atomic(task / 'event-000001.json', {'lease': lease, 'kind': 'failed', 'stage': 'train', 'seq': 1})
+            atomic(parent / 'run_manifest.json', {'lease': lease})
+            for name in ('latest.pt', 'best-015000.pt', 'replay/resume-003500.pt', 'replay/best-003500.pt'):
+                (parent / name).write_text(name, encoding='utf-8')
+            events = [{'event': 'control_end', 'q': q, 'step': 3000 + q * 750, 'render_counts': {'observe': 1}}
+                      for q in range(1, 23)]
+            prior_events = '\n'.join(map(json.dumps, events[:20])) + '\n'
+            current_events = '\n'.join(map(json.dumps, events[20:])) + '\n'
+            (parent / 'events.jsonl').write_text(prior_events, encoding='utf-8')
+            (output / 'events.jsonl').write_text(current_events, encoding='utf-8')
+
+            def facts(step, rounds, file):
+                return {'kind': 'resume', 'config': {}, 'manifest_hash': 'c' * 64,
+                        'model': {'clock': {'step': step}}, 'control': {'q': rounds},
+                        'best_ref': {'file': file.name, 'sha256': digest(file)}}
+
+            with patch('torch.load', side_effect=[facts(18500, 20, parent / 'best-015000.pt'),
+                                                  facts(3500, 0, parent / 'replay/best-003500.pt')]):
+                runner.preserve_reference_recovery(output, spec)
+            self.assertEqual(runner.control_events(output / 'recovery/control-events.jsonl'), events)
+            self.assertEqual((output / 'events.jsonl').read_text(encoding='utf-8'), current_events)
+            self.assertEqual((output / 'recovery/source-events.jsonl').read_text(encoding='utf-8'), prior_events)
+            self.assertEqual(digest(output / 'replay/resume-003500.pt'), digest(parent / 'replay/resume-003500.pt'))
+            self.assertEqual(digest(output / 'recovery/latest.pt'), digest(parent / 'latest.pt'))
+
     def test_seal_and_release_after_verified_readback(self):
         with TemporaryDirectory(prefix='hergf-archive-test-') as tmp:
             root = Path(tmp)

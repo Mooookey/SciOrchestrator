@@ -324,6 +324,63 @@ class Runner:
             raise ValueError('Run has no selected checkpoint')
         return self.checkpoint(output, ref['file'], ref['sha256'])
 
+    @staticmethod
+    def control_events(path):
+        with path.open(encoding='utf-8') as stream:
+            return [row for row in map(json.loads, stream) if row['event'] == 'control_end']
+
+    def preserve_reference_recovery(self, output, spec):
+        """Keep the committed prefix of a recovered B0 without changing either raw event stream."""
+        from hergf.persistence.files import retain_file
+        import torch
+
+        parent_lease = spec['resume_lease']
+        parent_spec = read(self.task(parent_lease) / 'spec.json')
+        parent = self.output(parent_spec)
+        terminal = self.lookup(parent_lease)
+        if (terminal['status'] != 'failed' or not any(row['kind'] == 'failed' and row.get('stage') == 'train'
+                                                     for row in terminal['events']) or
+                parent_spec['comparison'] != spec['comparison'] or parent_spec['relative'] != spec['resume_relative'] or
+                parent_spec['input'] != spec['input'] or parent_spec['config'] != spec['config'] or
+                parent_spec['commit'] != spec['commit'] or read(parent / 'run_manifest.json')['lease'] != parent_lease):
+            raise ValueError('B0 recovery must continue its own failed training attempt and fixed inputs')
+
+        def checkpoint_facts(path):
+            payload = torch.load(path, map_location='cpu')
+            if (payload['kind'] != 'resume' or payload['config'] != spec['config'] or
+                    payload['manifest_hash'] != spec['input']['observation_digest']):
+                raise ValueError('B0 recovery checkpoint differs from the fixed inputs')
+            return payload['model']['clock']['step'], payload['control']['q'], payload['best_ref']
+
+        checkpoint = self.checkpoint(parent, 'latest.pt')
+        boundary, committed, best = checkpoint_facts(checkpoint)
+        parent_events = self.control_events(parent / 'events.jsonl')
+        prefix = [row for row in parent_events if row['step'] <= boundary]
+        suffix = self.control_events(output / 'events.jsonl')
+        cycles = prefix + suffix
+        replay = checked_path(parent / 'replay', Path('resume-003500.pt'))
+        step, _, replay_best = checkpoint_facts(replay)
+        if (step != 3500 or not 3500 <= boundary < 20000 or committed != len(prefix) or
+                any(row['step'] <= boundary for row in suffix) or
+                [(row['q'], row['step']) for row in cycles] != [(q, 3000 + 750 * q) for q in range(1, 23)]):
+            raise ValueError('Recovery checkpoints or committed B0 control events are incomplete')
+
+        recovery = output / 'recovery'
+        retain_file(checkpoint, recovery / 'latest.pt')
+        retain_file(self.checkpoint(parent, best['file'], best['sha256']), recovery / best['file'])
+        retain_file(parent / 'events.jsonl', recovery / 'source-events.jsonl')
+        retain_file(replay, output / 'replay' / replay.name)
+        retained_best = checked_path(parent / 'replay', Path(replay_best['file']))
+        if digest(retained_best) != replay_best['sha256']:
+            raise ValueError('Inherited 3500-step best checkpoint differs from its recorded digest')
+        retain_file(retained_best, output / 'replay' / retained_best.name)
+        write_text(recovery / 'control-events.jsonl', ''.join(canonical(row) + '\n' for row in cycles))
+        atomic(recovery / 'lineage.json', {'source_lease': parent_lease, 'source_run': parent_spec['relative'],
+               'source_failure': next(row for row in terminal['events'] if row['kind'] == 'failed'),
+               'resume_step': boundary, 'resume_checkpoint_sha256': digest(checkpoint), 'parent_best': best,
+               'prefix_control_rounds': committed, 'inherited_replay': {'step': step, 'file': replay.name,
+               'sha256': digest(replay), 'best_ref': replay_best}})
+
     def artifacts(self, request):
         lease = request['lease']
         if self.lookup(lease)['status'] != 'finished':
@@ -350,16 +407,20 @@ class Runner:
         names = {'b0-summary': 'summary.json', 'b0-model': 'models/selected.pt',
                  'b0-control-counts': 'events.jsonl', 'b0-evaluation': 'evaluation/test-selected.json',
                  'b0-benchmark': 'evaluation/benchmark-selected.json'}
+        if spec.get('resume_source_commit'):
+            names.update({'b0-recovery': 'recovery/lineage.json', 'b0-control-counts': 'recovery/control-events.jsonl'})
         result = {name: fact(checked_path(output, Path(path))) for name, path in names.items()}
         summary = read(output / 'summary.json')
         expected = {3500, 20000}
         replay = {entry['step']: entry for entry in summary['replay']}
+        if 'b0-recovery' in result:
+            inherited = read(output / names['b0-recovery'])['inherited_replay']
+            replay[inherited['step']] = inherited
         if not expected <= replay.keys() or summary['control_cycles'] != 22:
             raise ValueError('B0 is missing planned replay or control boundaries')
         result['b0-selected-resume'] = {**fact(self.selected(output)), 'step': summary['best_ref']['step']}
-        with (output / 'events.jsonl').open(encoding='utf-8') as stream:
-            cycles = [(row['q'], row['step']) for row in map(json.loads, stream)
-                      if row['event'] == 'control_end' and isinstance(row.get('render_counts'), dict)]
+        cycles = [(row['q'], row['step']) for row in self.control_events(output / names['b0-control-counts'])
+                  if isinstance(row.get('render_counts'), dict)]
         if cycles != [(q, 3000 + 750 * q) for q in range(1, 23)]:
             raise ValueError('B0 control render counters are incomplete')
         for step in sorted(expected):
@@ -549,6 +610,8 @@ class Runner:
                 raise ValueError('Pending package differs from its sealed identity')
             if package.exists():
                 raise ValueError('Outbox path exists without a receipt identity')
+            if request.get('reference') and spec.get('resume_source_commit'):
+                self.preserve_reference_recovery(output, spec)
             self.write_provenance(output, spec)
             files = sorted(p for p in output.rglob('*') if p.is_file() and p.name != 'SHA256SUMS')
             if any(p != p.resolve() for p in files):

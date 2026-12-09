@@ -177,10 +177,11 @@ class Group:
             if state.execute('SELECT 1 FROM reclaim WHERE lease=?', (lease,)).fetchone():
                 raise StateError('The source is already reserved for reclamation')
         if reference:
+            required = {'b0-resume-3500', 'b0-resume-20000', 'b0-model', 'b0-summary', 'b0-selected-resume',
+                        'b0-control-counts', 'b0-evaluation', 'b0-benchmark'}
             if (self.batch.directory != self.primary.directory or row['comparison'] != self.spec['reference'] or
-                    self.mode(db) not in ('reference', 'paused') or set(evidence) != {
-                        'b0-resume-3500', 'b0-resume-20000', 'b0-model', 'b0-summary', 'b0-selected-resume',
-                        'b0-control-counts', 'b0-evaluation', 'b0-benchmark'}):
+                    self.mode(db) not in ('reference', 'paused') or not required <= evidence.keys() or
+                    evidence.keys() - required - {'b0-recovery'}):
                 raise StateError('B0 completion requires both replay boundaries, model and measured outputs')
         elif any(name.startswith('b0-') for name in evidence):
             raise StateError('Publish B0 artifacts via the reference completion operation')
