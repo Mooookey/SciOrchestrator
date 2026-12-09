@@ -461,6 +461,13 @@ class Batch:
             options.pop('save_steps', None)
         if options.get('deployment') and 'plan_ref' not in binding and exp != 'EXP20':
             raise StateError('Use fixed deployed models only for EXP20')
+        if deployment := options.get('deployment'):
+            if not isinstance(deployment, dict):
+                raise StateError('Supply a deployment model and checksum')
+            if 'execution_variant' in deployment:
+                if 'plan_ref' not in binding or not isinstance(deployment['execution_variant'], str):
+                    raise StateError('Deployment execution variants require a bound experiment and a named variant')
+                safe_name(deployment['execution_variant'])
         if options.get('local_only') and (not options.get('stop_after') or options.get('deployment')):
             raise StateError('A local-only run requires an explicit training window')
         for name in ('expected_bytes', 'package_bytes'):
@@ -495,7 +502,11 @@ class Batch:
                     raise StateError('Reference must be registered in the same family')
                 baseline = json.loads(original['request'])
                 for key in ('stop_after', 'resume_lease', 'runtime_benchmark', 'deployment', 'local_only', 'save_steps'):
-                    if baseline.get(key) != payload.get(key):
+                    reference_value, variant_value = baseline.get(key), payload.get(key)
+                    if key == 'deployment' and 'plan_ref' in binding and reference_value and variant_value:
+                        reference_value = {k: v for k, v in reference_value.items() if k != 'execution_variant'}
+                        variant_value = {k: v for k, v in variant_value.items() if k != 'execution_variant'}
+                    if reference_value != variant_value:
                         raise StateError(f'Reference has a different {key} boundary')
             for dependency in options.get('depends_on', []):
                 self.comparison(db, dependency)

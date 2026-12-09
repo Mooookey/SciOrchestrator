@@ -149,6 +149,20 @@ class BatchV2(unittest.TestCase):
             self.assertTrue(batch_power(self.batch, 'off')['complete'])
         self.batch.close()
 
+    def test_deployment_execution_variants_keep_the_same_model_identity(self):
+        self.batch.initialize(self.binding, None)
+        source = {'model': '/code/weights/model.pt', 'sha256': 'a' * 64}
+        self.prepare('reference', self.baseline, deployment={**source, 'execution_variant': 'conditional'})
+        common = dict(exp='READOUT', commit=self.baseline, config=self.config, node='host-a',
+                      item='fast', reference='reference')
+        registered = self.batch.prepare(identifier='dense', variant='dense', **common,
+                                        deployment={**source, 'execution_variant': 'dense-e4'})
+        self.assertEqual(json.loads(registered['request'])['deployment']['execution_variant'], 'dense-e4')
+        for change in ({'model': '/code/weights/different.pt'}, {'sha256': 'b' * 64}, {'profile_every': 10}):
+            with self.assertRaisesRegex(StateError, 'different deployment boundary'):
+                self.batch.prepare(identifier='different', variant='different', **common,
+                                   deployment={**source, **change, 'execution_variant': 'dense-e4'})
+
     def test_rejects_changed_plan_and_missing_alias(self):
         binding = {**self.binding, 'plan_sha256': 'f' * 64}
         with self.assertRaisesRegex(ValueError, 'plan_sha256'):
