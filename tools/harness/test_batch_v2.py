@@ -163,6 +163,22 @@ class BatchV2(unittest.TestCase):
                 self.batch.prepare(identifier='different', variant='different', **common,
                                    deployment={**source, **change, 'execution_variant': 'dense-e4'})
 
+    def test_prepared_same_node_reference_keeps_its_source_until_settlement(self):
+        self.batch.initialize(self.binding, None)
+        self.prepare('reference', self.baseline, runtime_benchmark=True)
+        reference, version = self.run_and_settle('reference', 0)
+        self.batch.prepare(identifier='fast', variant='fast', exp='READOUT', commit=self.baseline,
+                           config=self.config, node='host-a', item='fast', reference='reference',
+                           runtime_benchmark=True)
+        with self.batch.db(True) as db:
+            attempt = self.batch.attempt(db, reference['lease'])
+            self.assertEqual(self.batch.reclaim_reference(db, attempt),
+                             'Same-node comparison reference from comparison fast')
+        self.run_and_settle('fast', version)
+        with self.batch.db(True) as db:
+            attempt = self.batch.attempt(db, reference['lease'])
+            self.assertIsNone(self.batch.reclaim_reference(db, attempt))
+
     def test_rejects_changed_plan_and_missing_alias(self):
         binding = {**self.binding, 'plan_sha256': 'f' * 64}
         with self.assertRaisesRegex(ValueError, 'plan_sha256'):

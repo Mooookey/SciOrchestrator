@@ -558,6 +558,8 @@ class Batch:
     def references_run(request, lease, root):
         if request.get('resume_lease') == lease:
             return 'Resume'
+        if request.get('reference_lease') == lease:
+            return 'Same-node comparison'
         deployment = request.get('deployment')
         if deployment and root in PurePosixPath(deployment['model']).parents:
             return 'Deployment'
@@ -816,6 +818,18 @@ class Batch:
                     return f'Shared evidence {used[0]}'
         root = self.run_root(db, attempt)
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='comparison_node'").fetchone():
+            latest_reference = None
+            if 'plan_ref' in binding:
+                latest_reference = db.execute('''SELECT lease FROM attempt WHERE comparison=? AND node=?
+                    AND verdict='valid' ORDER BY number DESC LIMIT 1''',
+                                              (attempt['comparison'], attempt['node'])).fetchone()
+            if latest_reference and latest_reference['lease'] == attempt['lease']:
+                dependent = db.execute('''SELECT c.id FROM comparison c JOIN comparison_node p ON p.comparison=c.id
+                    LEFT JOIN item i ON i.exp=c.exp AND i.id=c.item
+                    WHERE c.reference=? AND p.node=? AND c.valid=0 AND i.outcome IS NULL
+                    ORDER BY c.id LIMIT 1''', (attempt['comparison'], attempt['node'])).fetchone()
+                if dependent:
+                    return f"Same-node comparison reference from comparison {dependent['id']}"
             rows = db.execute("""SELECT c.id AS comparison, NULL AS lease, c.request
                 FROM comparison c JOIN comparison_node p ON p.comparison=c.id WHERE c.valid=0 AND p.node=?
                 UNION ALL SELECT comparison, lease, request FROM attempt
