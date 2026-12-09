@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from concurrent.futures import ThreadPoolExecutor
+import json
 import unittest
 
 from group import Group
@@ -127,6 +128,65 @@ class SharedBatches(unittest.TestCase):
             path.write_text('Changed candidate pool', encoding='utf-8')
             with self.assertRaisesRegex(StateError, 'manifest changed'):
                 self.group.available(db, ['candidate-pool'], 'host-a')
+
+    def test_conditional_batch_requires_coverage_and_shares_admission(self):
+        with self.primary.write() as db:
+            db.execute("INSERT INTO family(exp,folder,card,allowance) VALUES ('E21','E21','card',0)")
+            for n in range(1, 20):
+                exp = f'E{n:02d}'
+                db.execute('INSERT INTO family(exp,folder,card,allowance) VALUES (?,?,?,1)', (exp, exp, 'card'))
+                db.execute('INSERT INTO item(exp,id,outcome) VALUES (?,?,?)',
+                           (exp, 'initial', 'measured' if n != 1 else None))
+        with self.group.locked() as db:
+            db.execute("UPDATE control SET mode='running'")
+        child, binding = test_batch_v2.BatchV2.make_batch(self, '20261209-100004', 'E21', self.baseline)
+        primary = self.primary.binding()
+        binding.update(group=primary['group'], conditional_family='E21',
+                       nodes=[{**node, 'root': '/runs/' + child.directory.name} for node in primary['nodes']])
+        matrix_path = child.directory / 'matrix.json'
+        matrix = json.loads(matrix_path.read_text())
+        item = 'E21-V02-01'
+        matrix['families'][0].update(items=[item], allowance=2)
+        matrix_path.write_text(json.dumps(matrix))
+        child.initialize(binding, child.directory)
+        Group(child).initialize()
+        path = child.directory / 'nominations.md'
+        path.write_text('Documented candidate and upstream evidence', encoding='utf-8')
+        with self.assertRaisesRegex(StateError, 'not been attached'):
+            dispatch(child, 'group-status', {})
+        with self.assertRaisesRegex(StateError, 'coverage of E01'):
+            dispatch(child, 'attach-batch', {'path': path.name})
+        with self.assertRaisesRegex(StateError, 'still need disposition'):
+            group_power(self.group, 'cpu')
+        with self.primary.write() as db:
+            db.execute("UPDATE item SET outcome='measured' WHERE exp='E01'")
+        dispatch(child, 'attach-batch', {'path': path.name})
+        self.assertEqual(dispatch(self.primary, 'group-status', {})['conditional_batches'][0]['batch'],
+                         child.directory.name)
+        for batch in [*self.batches, child]:
+            batch.bind_root('root-chat')
+        resumed = hook({'hook_event_name': 'SessionStart', 'source': 'resume', 'session_id': 'root-chat'}, self.root)
+        self.assertIn(child.directory.name, resumed['hookSpecificOutput']['additionalContext'])
+        original = self.claim(self.primary, 'B0')
+        with Group(child).locked() as db:
+            with self.assertRaisesRegex(StateError, 'occupied'):
+                Group(child).capacity('host-a', {'gpu_idle': True, 'free_bytes': 1000}, shared=db)
+            with self.assertRaisesRegex(StateError, 'unsettled work'):
+                self.group.resolve(db, 'E21', self.handoff('analysis/integration.md'))
+        self.primary.observe(original['lease'], [], reachable=False)
+        with Group(child).locked() as db:
+            with self.assertRaisesRegex(StateError, 'reconciliation'):
+                Group(child).capacity('host-a', {'gpu_idle': True, 'free_bytes': 1000}, shared=db)
+        path.write_text('Different candidate', encoding='utf-8')
+        with Group(child).locked() as db:
+            with self.assertRaisesRegex(StateError, 'evidence changed'):
+                Group(child).check_admission(db, item, 'host-b')
+        with child.write() as db:
+            db.execute("UPDATE item SET outcome='measured' WHERE id=?", (item,))
+        dispatch(self.primary, 'resolve-condition', {'family': 'E21', 'path': self.handoff('analysis/integration.md')})
+        with Group(child).locked() as db:
+            with self.assertRaisesRegex(StateError, 'already been resolved'):
+                Group(child).check_admission(db, item, 'host-b')
 
     def handoff(self, relative):
         path = self.primary.directory / 'handoffs' / 'READOUT' / relative

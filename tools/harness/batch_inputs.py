@@ -29,7 +29,10 @@ def has_reading(matrix):
 def validate_group(binding):
     group = binding['group']
     members = group['batches']
-    if (len(members) != 3 or len(set(members)) != 3 or binding['batch'] not in members or
+    conditional = binding.get('conditional_family')
+    if (len(members) != 3 or len(set(members)) != 3 or
+            (binding['batch'] in members) == (conditional is not None) or
+            (conditional is not None and conditional not in ('E21', 'EXP35', 'EXP36')) or
             any(not re.fullmatch(r'\d{8}-\d{6}', member) for member in members) or
             group['reference_node'] not in {node['id'] for node in binding['nodes']} or
             not all(node.get('shared_gpu_lock') is True for node in binding['nodes']) or
@@ -113,6 +116,9 @@ def inputs(directory, binding, *, require_reading=False):
                     f'Invalid shared evidence requirements for {item}')
     require(len({row[0][1] for row in rows}) == len(rows) and any(items for _, items in rows),
             'Use unique family folders and authorize at least one item')
+    if conditional := binding.get('conditional_family'):
+        require('group' in binding and [family[0] for family, _ in rows] == [conditional],
+                'A conditional batch must bind only its authorized family to the original group')
     authorized = {row[0][0] for row in rows if row[1]}
     resolved = set()
     while remaining := authorized - resolved:

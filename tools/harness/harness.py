@@ -316,7 +316,8 @@ def hook(event, root=BATCHES):
     if not session:
         return None
     matches = []
-    groups = set()
+    groups = {}
+    matched = set()
     for path in root.glob('????????-??????/state.sqlite3'):
         batch = Batch(path.parent)
         try:
@@ -330,12 +331,18 @@ def hook(event, root=BATCHES):
         except (OSError, ValueError, sqlite3.Error) as error:
             result = f'批次 {batch.directory.name} 上下文恢复失败。先交回主调度核对状态。\n{error}'
         matches.append(result)
-        if focus['role'] == 'root' and (group := batch.binding().get('group')):
-            groups.add(tuple(group['batches']))
+        matched.add(batch.directory.name)
+        if focus['role'] == 'root' and (spec := batch.binding().get('group')):
+            groups[tuple(spec['batches'])] = batch
     if len(matches) == 1:
         return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': matches[0]}}
-    if len(groups) == 1 and len(matches) == len(next(iter(groups))):
-        return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': '\n\n'.join(matches)}}
+    if len(groups) == 1:
+        core, batch = next(iter(groups.items()))
+        group = Group(batch)
+        with group.connect() as db:
+            members = {member.directory.name for member in group.members(db)}
+        if set(core) <= matched <= members:
+            return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': '\n\n'.join(matches)}}
     return None
 
 
@@ -457,7 +464,10 @@ def group_power(group, target, **payload):
     with group.locked() as shared:
         if group.mode(shared) != 'running':
             raise StateError('The group is not open for its final shutdown lifecycle')
-        for member in group.members:
+        if pending := group.unresolved(shared):
+            raise StateError('Conditional families still need disposition: ' + ', '.join(pending))
+        members = group.members(shared)
+        for member in members:
             with member.db(True) as db:
                 if target == 'off':
                     member.check_close(db)
@@ -468,7 +478,7 @@ def group_power(group, target, **payload):
                     raise StateError(f'Batch {member.directory.name} still has GPU work')
         result = batch_power(group.primary, target, **payload)
         if result['complete']:
-            for member in group.members[1:]:
+            for member in members[1:]:
                 if not member.status()['closed']:
                     with member.write() as db:
                         db.execute("UPDATE meta SET value=? WHERE key='power'", (encode(group.primary.status_power()),))
@@ -493,7 +503,11 @@ def group_operation(batch, command, payload):
         with group.locked() as db:
             group.publish(db, lease, evidence, reference=reference)
             return {'mode': group.mode(db), 'artifacts': list(evidence)}
-    with group.locked() as db:
+    with group.locked(require_member=command != 'attach-batch') as db:
+        if command == 'attach-batch':
+            return group.attach(db, **payload)
+        if command == 'resolve-condition':
+            return group.resolve(db, **payload)
         if command == 'resume-group':
             if group.mode(db) == 'reference':
                 raise StateError('Complete B0 and verify its receipt before resuming the group')
@@ -527,7 +541,8 @@ def dispatch(batch, command, payload):
         return batch.status(payload.get('exp'))
     if command == 'preflight':
         return preflight(batch, payload['binding'], payload.get('retry', False))
-    if command in ('group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'resume-group'):
+    if command in ('group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'resume-group',
+                   'attach-batch', 'resolve-condition'):
         return group_operation(batch, command, payload)
     if command == 'power':
         group = Group(batch)
@@ -587,7 +602,7 @@ def dispatch(batch, command, payload):
                 group.check_comparison(db, payload['identifier'], node['id'])
                 for retry in (False, True):
                     capacity = batch.capacity_snapshot(node['id'])
-                    present = group.capacity(node['id'], inventory(route, node))
+                    present = group.capacity(node['id'], inventory(route, node), shared=db)
                     try:
                         request = batch.claim(node=node['id'], capacity=capacity, inventory=present, **payload)
                         break
@@ -610,6 +625,7 @@ def main():
         'open', 'preflight', 'plan-digest', 'render-index', 'add-node', 'status', 'bind-root', 'bind-archive', 'archive-handoff',
         'assign', 'handoff', 'context', 'probe', 'provision', 'prepare', 'power',
         'group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'resume-group',
+        'attach-batch', 'resolve-condition',
         'claim', 'start', 'watch', 'reconcile', 'settle', 'coverage', 'block', 'submit-archive',
         'archive-wait', 'release', 'index', 'close', 'hook'))
     args = parser.parse_args()
