@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from browser import AutoPanel, quark_folder_route, validate_panel_entry, transfer_progress
 from cloud import acknowledge, source_present, submit
@@ -59,6 +59,18 @@ class Paths(unittest.TestCase):
 
 
 class NetdiskOnly(unittest.IsolatedAsyncioTestCase):
+    async def test_panel_auth_without_windows_client(self):
+        queue = SimpleNamespace(retry=Mock(), put_state=Mock())
+        worker = Worker({'instance': 'node', 'archive_mode': 'drive', 'panel_password_file': 'panel.txt'},
+                        Path('unused'), queue)
+        panel = SimpleNamespace(sign_in=AsyncMock())
+        worker.get_panel = AsyncMock(return_value=panel)
+
+        await worker.authenticate(None, {'target': 'panel', 'renew': False})
+
+        panel.sign_in.assert_awaited_once_with(False, 'panel.txt')
+        self.assertEqual(queue.put_state.call_args.args[1]['state'], 'authenticated')
+
     async def test_upload_readback_and_receipt_without_windows_client(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)

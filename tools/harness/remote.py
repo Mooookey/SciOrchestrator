@@ -96,6 +96,8 @@ class Route:
                      '--python', node['python'], '--outbox', node['outbox']]
         if 'runner_sha256' not in node:
             arguments.extend(['--gpu', str(node['gpu'])])
+        if node.get('shared_gpu_lock'):
+            arguments.append('--shared-gpu-lock')
         command = shlex.join([*arguments, operation, json.dumps(payload, ensure_ascii=True)])
         reply = self.execute(command, timeout)
         for block in reply.get('content', []):

@@ -26,6 +26,18 @@ def has_reading(matrix):
     return 'reading' in matrix or any('reading' in family for family in matrix['families'])
 
 
+def validate_group(binding):
+    group = binding['group']
+    members = group['batches']
+    if (len(members) != 3 or len(set(members)) != 3 or binding['batch'] not in members or
+            any(not re.fullmatch(r'\d{8}-\d{6}', member) for member in members) or
+            group['reference_node'] not in {node['id'] for node in binding['nodes']} or
+            not all(node.get('shared_gpu_lock') is True for node in binding['nodes']) or
+            any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', group[key])
+                for key in ('reference', 'reference_family'))):
+        raise ValueError('Invalid three-batch group or B0 identity')
+
+
 def inputs(directory, binding, *, require_reading=False):
     def path(key):
         value = Path(binding[key])
@@ -40,6 +52,11 @@ def inputs(directory, binding, *, require_reading=False):
     config_path, matrix_path = path('config'), path('matrix')
     config = json.loads(config_path.read_text(encoding='utf-8-sig'))
     matrix = json.loads(matrix_path.read_text(encoding='utf-8-sig'))
+    if 'science_plan_ref' in binding:
+        require(plan_digest(path('science_plan_ref')) == binding['science_plan_sha256'],
+                'Scientific source version differs from science_plan_sha256')
+    if 'matrix_sha256' in binding:
+        require(digest(matrix_path) == binding['matrix_sha256'], 'Execution matrix differs from matrix_sha256')
     indexed = require_reading or has_reading(matrix)
     if indexed:
         root = plan.parent
@@ -87,6 +104,13 @@ def inputs(directory, binding, *, require_reading=False):
         known.add(exp)
         rows.append(((exp, folder, str(card), allowance), items))
     dependencies = {family['id']: set(family.get('depends_on', [])) for family in matrix['families']}
+    if 'group' in binding:
+        validate_group(binding)
+        known_items = {item for _, items in rows for item in items}
+        for item, requirements in binding.get('item_requirements', {}).items():
+            require(item in known_items and isinstance(requirements, list) and requirements and
+                    all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name) for name in requirements),
+                    f'Invalid shared evidence requirements for {item}')
     require(len({row[0][1] for row in rows}) == len(rows) and any(items for _, items in rows),
             'Use unique family folders and authorize at least one item')
     authorized = {row[0][0] for row in rows if row[1]}

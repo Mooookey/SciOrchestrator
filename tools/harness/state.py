@@ -135,6 +135,13 @@ class Batch:
     def meta(db, key):
         return json.loads(db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()[0])
 
+    def status_power(self):
+        with self.db(True) as db:
+            return self.meta(db, 'power')
+
+    def frozen_config(self, binding):
+        return json.loads((self.directory / binding['config']).read_text(encoding='utf-8-sig'))
+
     def initialize(self, binding, cards):
         modern = 'plan_ref' in binding
         if binding['batch'] != self.directory.name or (not modern and binding['baseline'] != BASELINE):
@@ -433,13 +440,18 @@ class Batch:
         binding = self.binding()
         if config['seed'] != binding['seed'] or config['data']['root'] != binding['scene_root']:
             raise StateError('Scene or seed differs from the batch binding')
-        data = json.loads((self.directory / binding['config']).read_text(encoding='utf-8-sig'))['data']
+        data = self.frozen_config(binding)['data']
         if config['data'] != data or config['eval'] != binding['evaluation']:
             raise StateError('Data and evaluation definitions are fixed for this batch')
         allowed = {'stop_after', 'runtime_benchmark', 'resume_lease', 'expected_bytes', 'package_bytes',
-                   'depends_on', 'deployment', 'local_only', 'save_steps'}
+                   'depends_on', 'deployment', 'local_only', 'save_steps', 'requires'}
         if options.keys() - allowed:
             raise StateError('Unknown run options')
+        if 'requires' in options:
+            if 'group' not in binding or not isinstance(options['requires'], list):
+                raise StateError('Shared artifact prerequisites require a batch group and a list')
+            for name in options['requires']:
+                safe_name(name)
         save_steps = options.get('save_steps', [])
         if not isinstance(save_steps, list) or any(type(step) is not int or step <= 0 for step in save_steps):
             raise StateError('save_steps must be a list of completed positive training steps')
@@ -677,13 +689,15 @@ class Batch:
             if current_capacity != capacity:
                 raise CapacityChanged('Node capacity reservations changed during the probe')
             _, queued = current_capacity
-            queued_packages = sum(size for lease, size in queued.items() if lease != retry_evaluation)
+            queued_packages = (sum(size for lease, size in queued.items() if lease != retry_evaluation) +
+                               inventory.get('shared_pending_bytes', 0))
             required = additional + package + queued_packages + configured['reserve_bytes']
             if modern:
                 readback = db.execute("""SELECT facts FROM archive q JOIN attempt a
                     ON a.comparison=q.comparison AND a.number=q.number WHERE a.node=? AND q.receipt IS NULL""",
                                       (node,))
-                required += max([package, *queued.values(), *(json.loads(r[0])['size'] for r in readback)])
+                required += max([package, inventory.get('shared_readback_bytes', 0),
+                                 *queued.values(), *(json.loads(r[0])['size'] for r in readback)])
             available = inventory['free_bytes']
             if available < required:
                 raise StateError(f'Insufficient space on {node}: available={available}, required={required}, '
@@ -777,6 +791,18 @@ class Batch:
                        ON a.comparison=q.comparison AND a.number=q.number ORDER BY q.rowid""")]
 
     def reclaim_reference(self, db, attempt):
+        binding = self.meta(db, 'binding')
+        if (group := binding.get('group')) and binding['batch'] == group['batches'][0] and (
+                attempt['comparison'] == group['reference'] and attempt['verdict'] == 'valid'):
+            return 'Shared B0 source for all three batches'
+        if group:
+            register = self.directory.parent / group['batches'][0] / 'group.sqlite3'
+            if register.is_file():
+                with closing(sqlite3.connect(register.as_uri() + '?mode=ro', uri=True, timeout=15)) as shared:
+                    used = shared.execute('SELECT name FROM artifact WHERE batch=? AND lease=? LIMIT 1',
+                                          (binding['batch'], attempt['lease'])).fetchone()
+                if used:
+                    return f'Shared evidence {used[0]}'
         root = self.run_root(db, attempt)
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='comparison_node'").fetchone():
             rows = db.execute("""SELECT c.id AS comparison, NULL AS lease, c.request

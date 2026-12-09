@@ -328,8 +328,12 @@ class AutoPanel:
             password = self.page.locator('input[type=password]').filter(visible=True)
             account = self.page.locator(".disk-list").get_by_text(self.account, exact=True).filter(visible=True)
             public_disk = self.text("public_disk")
-            ready = account.or_(public_disk).or_(self.text("authorize"))
-            await password.or_(ready).first.wait_for(timeout=20_000)
+            ready = account.or_(self.text("authorize"))
+            await password.or_(ready).or_(public_disk).first.wait_for(timeout=20_000)
+            opened_disk = bool(await public_disk.count() and not await password.count() and not await ready.count())
+            if opened_disk:
+                await self.click("public_disk")
+                await password.or_(ready).first.wait_for(timeout=20_000)
             if await password.count():
                 field = await self.unique(password, "AutoPanel unlock password")
                 self.assert_origin()
@@ -362,10 +366,11 @@ class AutoPanel:
                 else:
                     await field.press("Enter")
                 await password.first.wait_for(state="hidden", timeout=20_000)
-                await ready.first.wait_for(timeout=20_000)
-            self.assert_origin()
-            if await public_disk.count():
-                await self.click("public_disk")
+                if not opened_disk:
+                    await ready.or_(public_disk).first.wait_for(timeout=20_000)
+                    if await public_disk.count() and not await ready.count():
+                        await self.click("public_disk")
+            await ready.first.wait_for(timeout=20_000)
             self.assert_origin()
             await self.watch_page(self.page)
             self.url = self.page.url

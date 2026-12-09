@@ -322,7 +322,7 @@ class Worker:
 
     async def authenticate(self, desktop, request):
         try:
-            if not await desktop.ready():
+            if desktop is not None and not await desktop.ready():
                 raise TransferError("DESKTOP_UNAVAILABLE", "Unlock Windows and run auth again.")
             if request["target"] in {"all", "panel", "console"}:
                 async with self.panel_lock:

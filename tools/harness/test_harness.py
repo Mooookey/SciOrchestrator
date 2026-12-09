@@ -11,9 +11,11 @@ import unittest
 from unittest.mock import patch
 
 import archive
-from harness import GUIDE, dispatch, hook, release
+from harness import BATCHES, dispatch, hook, release
 from remote import RemoteError, launcher_for
 from state import BASELINE, Batch, StateError
+
+LEGACY_CARDS = BATCHES / '20261128-204303' / 'guidance' / 'harness' / 'experiments'
 
 
 class Dispatch(unittest.TestCase):
@@ -33,7 +35,7 @@ class Dispatch(unittest.TestCase):
                         'source_remote': 'test', 'nodes': [self.node], 'seed': 0, 'scene': 'cut_roasted_beef',
                         'scene_root': self.config['data']['root'], 'plan': 'handoff.md', 'config': 'config.json',
                         'evaluation': self.config['eval']}
-        self.batch.initialize(self.binding, GUIDE / 'experiments')
+        self.batch.initialize(self.binding, LEGACY_CARDS)
         self.prepare('EXP16', 'LF0')
         self.prepare('EXP16', 'LF1', item='LF1', reference='LF0')
         self.prepare('EXP01', 'A0')
@@ -357,7 +359,7 @@ class Dispatch(unittest.TestCase):
                                 'agent_id': 'unrelated'}, self.root))
 
     def test_existing_batch_is_idempotent_and_unfinished_batch_cannot_close(self):
-        self.batch.initialize(self.binding, GUIDE / 'experiments')
+        self.batch.initialize(self.binding, LEGACY_CARDS)
         with self.assertRaisesRegex(StateError, 'Pending items=73'):
             self.batch.close()
 

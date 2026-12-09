@@ -93,7 +93,9 @@ class Runner:
         self.root = args.root.resolve()
         self.repository = args.repository.resolve()
         self.outbox = args.outbox.resolve()
-        self.gpu_lock = self.root / 'gpu-0.lock'
+        self.shared_gpu_lock = getattr(args, 'shared_gpu_lock', False)
+        self.gpu_lock = (Path(__file__).resolve().parents[2] / 'runtime' if self.shared_gpu_lock
+                         else self.root) / 'gpu-0.lock'
 
     def git(self, checkout, *arguments):
         return subprocess.check_output(['git', '-C', str(checkout), *arguments],
@@ -265,6 +267,7 @@ class Runner:
                 atomic(pinned, spec)
             output = self.output(spec)
             self.reserve_output(task, spec, output)
+            self.gpu_lock.parent.mkdir(parents=True, exist_ok=True)
             with lock(self.gpu_lock, False) as gpu:
                 if not self.inventory()['gpu_idle']:
                     raise ValueError('Exactly one idle GPU is required')
@@ -274,6 +277,7 @@ class Runner:
                            '--root', str(self.root), '--node', self.args.node,
                            '--repository', str(self.repository), '--python', self.args.python,
                            '--outbox', str(self.outbox),
+                           *(['--shared-gpu-lock'] if self.shared_gpu_lock else []),
                            'supervise', canonical({'lease': lease, 'retry': retry,
                                                     'gpu_fd': gpu.fileno(), 'gate_fd': gate})]
                     child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -318,6 +322,54 @@ class Runner:
         if not ref:
             raise ValueError('Run has no selected checkpoint')
         return self.checkpoint(output, ref['file'], ref['sha256'])
+
+    def artifacts(self, request):
+        lease = request['lease']
+        if self.lookup(lease)['status'] != 'finished':
+            raise ValueError('Only a finished run can supply shared artifacts')
+        spec = read(self.task(lease) / 'spec.json')
+        output = self.output(spec)
+        if read(output / 'run_manifest.json')['lease'] != lease:
+            raise ValueError('Artifact run does not match the source lease')
+        sealed = read(self.task(lease) / 'package.json')
+        checksums = output / 'SHA256SUMS'
+        if digest(checksums) != sealed['members_sha256']:
+            raise ValueError('Run checksum manifest differs from the sealed archive')
+        members = {path: sha for sha, path in (line.split('  ', 1)
+                   for line in checksums.read_text(encoding='utf-8').splitlines())}
+
+        def fact(path):
+            sha = digest(path)
+            if members.get(path.relative_to(output).as_posix()) != sha:
+                raise ValueError(f'Artifact differs from the sealed archive: {path.name}')
+            return {'path': str(path), 'size': path.stat().st_size, 'sha256': sha}
+
+        if not request.get('reference'):
+            return {name: fact(checked_path(output, Path(relative))) for name, relative in request['paths'].items()}
+        names = {'b0-summary': 'summary.json', 'b0-model': 'models/selected.pt',
+                 'b0-control-counts': 'events.jsonl', 'b0-evaluation': 'evaluation/test-selected.json',
+                 'b0-benchmark': 'evaluation/benchmark-selected.json'}
+        result = {name: fact(checked_path(output, Path(path))) for name, path in names.items()}
+        summary = read(output / 'summary.json')
+        expected = {3500, 20000}
+        replay = {entry['step']: entry for entry in summary['replay']}
+        if not expected <= replay.keys() or summary['control_cycles'] != 22:
+            raise ValueError('B0 is missing planned replay or control boundaries')
+        result['b0-selected-resume'] = {**fact(self.selected(output)), 'step': summary['best_ref']['step']}
+        with (output / 'events.jsonl').open(encoding='utf-8') as stream:
+            cycles = [(row['q'], row['step']) for row in map(json.loads, stream)
+                      if row['event'] == 'control_end' and isinstance(row.get('render_counts'), dict)]
+        if cycles != [(q, 3000 + 750 * q) for q in range(1, 23)]:
+            raise ValueError('B0 control render counters are incomplete')
+        for step in sorted(expected):
+            entry = replay[step]
+            checkpoint = checked_path(output / 'replay', Path(entry['file']))
+            ref = entry['best_ref']
+            best = fact(checked_path(output / 'replay', Path(ref['file'])))
+            if best['sha256'] != ref['sha256']:
+                raise ValueError(f'B0 replay best reference differs at step {step}')
+            result[f'b0-resume-{step}'] = {**fact(checkpoint), 'step': step, 'best': best}
+        return result
 
     def deploy_input(self, spec):
         source = Path(spec['deployment']['model'])
@@ -654,7 +706,9 @@ def main():
     p.add_argument('--python', required=True)
     p.add_argument('--outbox', type=Path, required=True)
     p.add_argument('--gpu', type=int)
-    p.add_argument('operation', choices=('probe', 'preflight', 'provision', 'verify', 'start', 'lookup', 'reconcile', 'wait', 'seal', 'release', 'supervise'))
+    p.add_argument('--shared-gpu-lock', action='store_true')
+    p.add_argument('operation', choices=('probe', 'preflight', 'provision', 'verify', 'start',
+                   'lookup', 'reconcile', 'wait', 'artifacts', 'seal', 'release', 'supervise'))
     p.add_argument('request')
     args = p.parse_args()
     runner = Runner(args)

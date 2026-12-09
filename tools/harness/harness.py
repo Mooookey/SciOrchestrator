@@ -17,6 +17,7 @@ from tempfile import NamedTemporaryFile
 import archive
 from batch_inputs import inputs, plan_digest
 from dispatch_context import render_context
+from group import Group
 from reading import render_index
 from remote import RemoteError, Route
 from state import Batch, CapacityChanged, StateError, encode, timestamp_id
@@ -223,7 +224,10 @@ def release(batch, lease):
     receipt = archive.inspect(node, facts).get('receipt')
     if not receipt:
         raise StateError('Cannot verify the batch archive receipt before reclamation')
-    batch.reclaim(lease)
+    group = Group(batch)
+    with group.locked() as db:
+        group.guard_reclaim(db, lease)
+        batch.reclaim(lease)
     request = {'lease': lease, 'receipt': receipt}
     if 'transfer_state' in node:
         request['transfer_state'] = node['transfer_state']
@@ -308,6 +312,7 @@ def hook(event, root=BATCHES):
     if not session:
         return None
     matches = []
+    groups = set()
     for path in root.glob('????????-??????/state.sqlite3'):
         batch = Batch(path.parent)
         try:
@@ -321,8 +326,12 @@ def hook(event, root=BATCHES):
         except (OSError, ValueError, sqlite3.Error) as error:
             result = f'批次 {batch.directory.name} 上下文恢复失败。先交回主调度核对状态。\n{error}'
         matches.append(result)
+        if focus['role'] == 'root' and (group := batch.binding().get('group')):
+            groups.add(tuple(group['batches']))
     if len(matches) == 1:
         return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': matches[0]}}
+    if len(groups) == 1 and len(matches) == len(next(iter(groups))):
+        return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': '\n\n'.join(matches)}}
     return None
 
 
@@ -440,6 +449,57 @@ def batch_power(batch, target, retry=False, seconds=10):
             'errors': errors}
 
 
+def group_power(group, target, **payload):
+    with group.locked() as shared:
+        if group.mode(shared) != 'running':
+            raise StateError('The group is not open for its final shutdown lifecycle')
+        for member in group.members:
+            with member.db(True) as db:
+                if target == 'off':
+                    member.check_close(db)
+                elif any(db.execute(query).fetchone() for query in (
+                        'SELECT 1 FROM item WHERE outcome IS NULL',
+                        "SELECT 1 FROM attempt WHERE verdict IS NULL OR phase IN ('leased','running','unknown')",
+                        'SELECT 1 FROM node_block')):
+                    raise StateError(f'Batch {member.directory.name} still has GPU work')
+        result = batch_power(group.primary, target, **payload)
+        if result['complete']:
+            for member in group.members[1:]:
+                if not member.status()['closed']:
+                    with member.write() as db:
+                        db.execute("UPDATE meta SET value=? WHERE key='power'", (encode(group.primary.status_power()),))
+        return result
+
+
+def group_operation(batch, command, payload):
+    group = Group(batch)
+    if not group.spec:
+        raise StateError('This batch does not belong to a shared group')
+    if command in ('complete-reference', 'publish-artifacts'):
+        lease = payload['lease']
+        reference = command == 'complete-reference'
+        if reference:
+            output_index(batch)
+        row, node = batch.run_request(lease)
+        if row['phase'] != 'finished' or row['verdict'] != 'valid':
+            raise StateError('Shared evidence first requires independent settlement')
+        with Route(node['route']) as route:
+            evidence = route.call(node, 'artifacts', {'lease': lease, 'reference': reference,
+                                                     'paths': payload.get('paths', {})}, timeout=60)
+        with group.locked() as db:
+            group.publish(db, lease, evidence, reference=reference)
+            return {'mode': group.mode(db), 'artifacts': list(evidence)}
+    with group.locked() as db:
+        if command == 'resume-group':
+            if group.mode(db) == 'reference':
+                raise StateError('Complete B0 and verify its receipt before resuming the group')
+            db.execute("UPDATE control SET mode='running' WHERE id=1")
+            return {'mode': group.mode(db)}
+        if command == 'freeze-manifest':
+            return group.freeze_manifest(db, **payload)
+        return group.summary(db)
+
+
 def dispatch(batch, command, payload):
     if command == 'render-index':
         if payload['batch'] != batch.directory.name:
@@ -454,6 +514,7 @@ def dispatch(batch, command, payload):
                 raise StateError(encode(result))
         historical_cards = batch.directory / 'guidance' / 'harness' / 'experiments'
         batch.initialize(payload, historical_cards if historical_cards.is_dir() else GUIDE / 'experiments')
+        Group(batch, payload).initialize()
         result = {'batch': batch.directory.name, 'state': str(batch.path)}
         if matrix := batch.reading_matrix():
             result['reading_index'] = str(write_reading_index(batch, payload, matrix))
@@ -462,13 +523,24 @@ def dispatch(batch, command, payload):
         return batch.status(payload.get('exp'))
     if command == 'preflight':
         return preflight(batch, payload['binding'], payload.get('retry', False))
+    if command in ('group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'resume-group'):
+        return group_operation(batch, command, payload)
     if command == 'power':
+        group = Group(batch)
+        if group.spec:
+            return group_power(group, **payload)
         return batch_power(batch, **payload)
     if command == 'add-node':
         return add_node(batch, payload['node'])
     if command == 'probe' and payload.get('all') is True:
         return {'nodes': probe_nodes(batch.binding())}
     if command in ('start', 'reconcile', 'watch'):
+        if command == 'start':
+            group = Group(batch)
+            if group.spec:
+                row, _ = batch.run_request(payload['lease'])
+                with group.locked() as db:
+                    group.check_comparison(db, row['comparison'], row['node'])
         return remote_run(batch, command, payload['lease'])
     if command == 'submit-archive':
         return submit_archive(batch, payload['lease'])
@@ -506,14 +578,18 @@ def dispatch(batch, command, payload):
                 payload['config'] = verified['config']
                 row = batch.prepare(node=node['id'], **payload)
                 return {key: row[key] for key in ('id', 'exp', 'item', 'reference')}
-            capacity = batch.capacity_snapshot(node['id'])
-            try:
-                request = batch.claim(node=node['id'], capacity=capacity, inventory=inventory(route, node),
-                                      **payload)
-            except CapacityChanged:
-                capacity = batch.capacity_snapshot(node['id'])
-                request = batch.claim(node=node['id'], capacity=capacity, inventory=inventory(route, node),
-                                      **payload)
+            group = Group(batch)
+            with group.locked() as db:
+                group.check_comparison(db, payload['identifier'], node['id'])
+                for retry in (False, True):
+                    capacity = batch.capacity_snapshot(node['id'])
+                    present = group.capacity(node['id'], inventory(route, node))
+                    try:
+                        request = batch.claim(node=node['id'], capacity=capacity, inventory=present, **payload)
+                        break
+                    except CapacityChanged:
+                        if retry:
+                            raise
             return {key: request[key] for key in ('comparison', 'attempt', 'lease', 'node', 'gpu',
                                                   'commit', 'relative') if key in request}
     method = {'bind-root': batch.bind_root, 'bind-archive': batch.bind_archive,
@@ -529,6 +605,7 @@ def main():
     parser.add_argument('command', choices=(
         'open', 'preflight', 'plan-digest', 'render-index', 'add-node', 'status', 'bind-root', 'bind-archive', 'archive-handoff',
         'assign', 'handoff', 'context', 'probe', 'provision', 'prepare', 'power',
+        'group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'resume-group',
         'claim', 'start', 'watch', 'reconcile', 'settle', 'coverage', 'block', 'submit-archive',
         'archive-wait', 'release', 'index', 'close', 'hook'))
     args = parser.parse_args()

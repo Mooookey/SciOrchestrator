@@ -1,6 +1,6 @@
 # HER-GF 批次开工清单
 
-修订日期　2026-12-09（北京时间）
+修订时间　2026-12-09 15:04（北京时间）
 
 可选飞书通知。在 Windows 上从本批调度对话运行 `./tools/codex-notify/start.ps1`，配置和关闭见[飞书通知说明](../../tools/codex-notify/README.md)。
 
@@ -12,6 +12,12 @@
 - 在夸克 `<quark_root>/<batch>` 预建批次目录。在本机 ResearchTransfer 为两台各建 `archive_mode: "drive"` 配置和独立运行目录。可在 `init` 时传 `--archive-mode drive`。配置的 `ssh_host`、`console_instance`、源队列和 outbox 与批次绑定对应。以有部署权限的连接准备源队列工具，再启动 `worker --peer-config <第二台配置>`。沿用专用受限密钥时，其 forced command 也要指到新版 `ssh_entry.py` 和本批来源队列。凭证入口及恢复见[归档指南](services/回传与归档.md)。
 - 两台的统一工具根为 `/root/autodl-tmp/SciOrchestrator`。绑定使用 `tools/harness/runner.py` 和 `tools/research-transfer/transfer.py`，用实际 runner 文件计算 SHA-256。统一根下的 `.sci-orchestrator-revision` 对应源码仓库提交。
 - 先用 `render-index` 预览已填好的[索引模板](INDEX.md)，核对方案章节、授权项、依赖及各角色的必读材料。再用 `preflight` 检查 `{"binding": <binding.json 内容>}`。修复网盘检查后可带 `"retry":true` 重试。首开 `open` 自动检查并生成批次 `INDEX.md`。节点预算包含一次运行新增输出、封包、源端读回暂存和余量。在跑时仍按实测空间领单。
+
+## 三批共用节点与参考
+
+三份绑定使用相同的 `group`。`batches` 按参考来源批、其余两批的顺序填写时间戳。`reference`、`reference_family`、`reference_node` 固定 B0 的比较名、族和来源节点。先开来源批，再逐一开其余两批。各批使用独立 runner `root`，在两台节点的配置中均启用 `shared_gpu_lock`。`science_plan_ref` 与 `science_plan_sha256` 可固定对应的科学原案，`matrix_sha256` 固定执行矩阵。三批使用同一对双来源 Transfer 配置。
+
+`item_requirements` 从比较 ID 指向所需证据名。派发时可在 `prepare.requires` 补充该行所需的实际证据。计时证据名应登记在 `group.same_node_artifacts`，领取时检查目标节点。候选池等冻结输入清单登记在 `group.frozen_manifests`。各族继续使用本族的 `reference` 和 `depends_on`。证据缺失只影响依赖它的比较。 [三批调度与证据发布](services/调度与状态.md#三批共享调度)
 
 ## 填写阅读索引
 
