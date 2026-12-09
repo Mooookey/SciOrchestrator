@@ -8,7 +8,7 @@
 
 1. 阅读[开工清单](REQUIREMENTS.md)。科学方案放在独立的外部 `plans` 目录。按[索引模板](INDEX.md)将方案章节、授权、依赖和各角色必读内容填进本批 `matrix.json`，再准备 `binding.json`、`config.json` 及夸克批次目录。用 `render-index` 预览填好的索引。
 2. 用 [harness.py](../../tools/harness/harness.py) 执行 `open --input <binding.json>`。开批校验通过后，批次根目录生成 `INDEX.md`。用 `bind-root` 登记当前会话。实际输入通过文件或 stdin 提交，CLI 调用方式见[状态服务](services/调度与状态.md)。
-3. 每族先实现、由独立 Sol 审查，再在节点上 `prepare → claim → start → watch`。正式实现固定完整 SHA。一次运行需要核对参考、实际配置、容量和租约。执行与分析按族复用会话。四个子代理槽由调度按交接轮换。
+3. 每族先实现、由独立 Sol 首审。需要退回时，由原 Astra 集中修订一次并提交新 SHA 和验证结果，随后结束审查交付。节点操作使用 `prepare → claim → start → watch`，正式运行固定完整 SHA，并核对参考、实际配置、容量和租约。执行与分析按族复用会话。四个子代理槽由调度按交接轮换。
 4. `finished` 交独立分析和同一名归档角色。计算期间可异步上传，计时时尽量错开。两台 GPU 工作排空后，通过 `power` 统一切到无卡，完成剩余传输、核验与回收，确认关机后 `close`。 [网盘与关机](services/回传与归档.md)
 
 ## 可配置位置
