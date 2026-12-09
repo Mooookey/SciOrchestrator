@@ -129,6 +129,24 @@ class SharedBatches(unittest.TestCase):
             with self.assertRaisesRegex(StateError, 'manifest changed'):
                 self.group.available(db, ['candidate-pool'], 'host-a')
 
+    def test_pause_stops_cross_batch_claims_and_preserves_received_events(self):
+        with self.assertRaisesRegex(StateError, 'Complete B0'):
+            dispatch(self.primary, 'pause-group', {})
+        with self.group.locked() as db:
+            db.execute("UPDATE control SET mode='running'")
+        self.prepare(self.batches[1], 'other')
+        run = self.claim(self.primary, 'B0')
+        lease = run['lease']
+        self.primary.observe(lease, [{'lease': lease, 'seq': 1, 'kind': 'started'}])
+        self.assertEqual(dispatch(self.batches[1], 'pause-group', {})['mode'], 'paused')
+        with self.assertRaisesRegex(StateError, 'paused'):
+            self.claim(self.batches[1], 'other')
+        self.assertEqual(self.primary.status()['attempts'][0]['phase'], 'running')
+        self.primary.observe(lease, [{'lease': lease, 'seq': 2, 'kind': 'finished'}])
+        self.assertEqual(self.primary.status()['attempts'][0]['phase'], 'finished')
+        self.assertEqual(dispatch(self.primary, 'resume-group', {})['mode'], 'running')
+        self.assertEqual(self.claim(self.batches[1], 'other')['comparison'], 'other')
+
     def test_conditional_batch_requires_coverage_and_shares_admission(self):
         with self.primary.write() as db:
             db.execute("INSERT INTO family(exp,folder,card,allowance) VALUES ('E21','E21','card',0)")

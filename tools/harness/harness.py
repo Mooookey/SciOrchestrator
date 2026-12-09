@@ -508,10 +508,11 @@ def group_operation(batch, command, payload):
             return group.attach(db, **payload)
         if command == 'resolve-condition':
             return group.resolve(db, **payload)
-        if command == 'resume-group':
+        if command in ('pause-group', 'resume-group'):
             if group.mode(db) == 'reference':
-                raise StateError('Complete B0 and verify its receipt before resuming the group')
-            db.execute("UPDATE control SET mode='running' WHERE id=1")
+                raise StateError('Complete B0 and verify its receipt before changing group dispatch')
+            mode = 'paused' if command == 'pause-group' else 'running'
+            db.execute('UPDATE control SET mode=? WHERE id=1', (mode,))
             return {'mode': group.mode(db)}
         if command == 'freeze-manifest':
             return group.freeze_manifest(db, **payload)
@@ -541,7 +542,7 @@ def dispatch(batch, command, payload):
         return batch.status(payload.get('exp'))
     if command == 'preflight':
         return preflight(batch, payload['binding'], payload.get('retry', False))
-    if command in ('group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'resume-group',
+    if command in ('group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'pause-group', 'resume-group',
                    'attach-batch', 'resolve-condition'):
         return group_operation(batch, command, payload)
     if command == 'power':
@@ -624,7 +625,7 @@ def main():
     parser.add_argument('command', choices=(
         'open', 'preflight', 'plan-digest', 'render-index', 'add-node', 'status', 'bind-root', 'bind-archive', 'archive-handoff',
         'assign', 'handoff', 'context', 'probe', 'provision', 'prepare', 'power',
-        'group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'resume-group',
+        'group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'pause-group', 'resume-group',
         'attach-batch', 'resolve-condition',
         'claim', 'start', 'watch', 'reconcile', 'settle', 'coverage', 'block', 'submit-archive',
         'archive-wait', 'release', 'index', 'close', 'hook'))
