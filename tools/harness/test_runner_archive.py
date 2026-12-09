@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import json
 from tempfile import TemporaryDirectory
 import tarfile
 from types import SimpleNamespace
@@ -19,6 +20,20 @@ if os.name != 'nt':
 
 @unittest.skipIf(os.name == 'nt', 'Source queue and archive runner run on Linux')
 class RunnerArchive(unittest.TestCase):
+    def test_reserve_modern_single_gpu_lease(self):
+        with TemporaryDirectory(prefix='hergf-manifest-test-') as tmp:
+            root = Path(tmp)
+            runner = Runner(SimpleNamespace(root=root, repository=root, outbox=root))
+            spec = {'config': {}, 'batch': '20261209-145344', 'exp': 'E17', 'node': 'test',
+                    'lease': 'a' * 32, 'comparison': 'B0', 'commit': 'b' * 40, 'attempt': 1,
+                    'input': {}, 'relative': 'test-output', 'source_remote': 'test-repository'}
+            with patch.object(runner, 'validate_job', return_value={}):
+                output = root / 'run'
+                runner.reserve_output(root, spec, output)
+            manifest = json.loads((output / 'run_manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['gpu'], 0)
+            self.assertNotIn('gpu', spec)
+
     def test_seal_and_release_after_verified_readback(self):
         with TemporaryDirectory(prefix='hergf-archive-test-') as tmp:
             root = Path(tmp)

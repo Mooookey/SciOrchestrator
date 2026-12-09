@@ -210,8 +210,9 @@ class Runner:
         if not stamp.exists():
             if any(output.iterdir()):
                 raise ValueError('Run directory contains unattributed files')
-            details = {k: spec[k] for k in ('batch', 'exp', 'node', 'gpu', 'lease', 'comparison',
+            details = {k: spec[k] for k in ('batch', 'exp', 'node', 'lease', 'comparison',
                                            'commit', 'attempt', 'input', 'relative', 'source_remote')}
+            details['gpu'] = spec.get('gpu', 0)
             details['config_sha256'] = digest(config)
             atomic(stamp, details)
         shutil.copyfile(config, output / 'config.yaml')
