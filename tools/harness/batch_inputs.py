@@ -63,10 +63,22 @@ def validate_group(binding):
         raise ValueError('Invalid three-batch group or B0 identity')
 
 
+def input_path(directory, value):
+    path = (directory / value).resolve()
+    imported = directory.parent.parent
+    manifest = imported / 'manifest.json'
+    if imported.name == 'legacy' and directory.parent.name == 'experiments' and manifest.is_file():
+        index = json.loads(manifest.read_text(encoding='utf-8'))
+        original = (Path(index['source']) / directory.name / value).resolve()
+        copy = index['references'].get(str(original))
+        if copy:
+            return (imported.parent / copy).resolve()
+    return path
+
+
 def inputs(directory, binding, *, require_reading=False):
     def path(key):
-        value = Path(binding[key])
-        return (directory / value).resolve()
+        return input_path(directory, binding[key])
 
     def require(condition, message):
         if not condition:
@@ -85,7 +97,8 @@ def inputs(directory, binding, *, require_reading=False):
     indexed = require_reading or has_reading(matrix)
     if indexed:
         root = plan.parent
-        require('plans' in (part.casefold() for part in root.parts)
+        archived_plans = directory.parent.parent / 'references'
+        require(('plans' in (part.casefold() for part in root.parts) or root.is_relative_to(archived_plans))
                 and root != directory and root not in directory.parents and directory not in root.parents,
                 'plan_ref must point into a separate external plans directory')
         require(plan.suffix == '.md', 'plan_ref must be a Markdown file')

@@ -3,7 +3,7 @@
 from pathlib import Path
 from urllib.parse import quote
 
-from batch_inputs import plan_digest
+from batch_inputs import input_path, plan_digest
 from reading import ROLE_LABEL, STAGE_LABEL, markdown_section, reading_line
 from state import StateError
 
@@ -93,7 +93,7 @@ def next_action(focus):
 def render_context(batch, focus, guide, research, cli):
     role, stage, binding = (focus[key] for key in ('role', 'stage', 'binding'))
     directory = batch.directory
-    plan = (directory / binding.get('plan_ref', binding.get('plan'))).resolve()
+    plan = input_path(directory, binding.get('plan_ref', binding.get('plan')))
     if focus['indexed'] and plan_digest(plan) != binding['plan_sha256']:
         raise StateError('Scientific plan version differs from the frozen plan_sha256; restore the bound files')
     archived = directory / 'guidance' / 'harness'

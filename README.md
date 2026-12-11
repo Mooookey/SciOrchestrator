@@ -2,12 +2,12 @@
 
 修订时间　2026-12-05 23:11（北京时间）
 
-科研自动化框架的源码仓库。当前接入 HER-GF，Windows 调度端的共享资源池支持 1–10 台单机单卡。实验方案、批次状态、模型源码、训练数据和本机凭证分别由其原有入口管理。
+科研自动化框架的源码仓库。通用 Harness 通过 SSH 管理动态单卡主机，支持显式显存预算下的同卡多 run、实验级独占和共享队列。入口、配置与旧批次续办见 [Harness 调度与运行](tools/harness/README.md)。实验源码、训练数据和本机凭证由各自的入口管理。
 
 | 目录 | 内容 |
 |---|---|
 | `cur_exp_guidance/harness/` | 开工清单、角色、派发 Prompt、交接与服务契约 |
-| `tools/harness/` | 调度 CLI、SQLite 状态、MCP 适配、云端 `runner.py` 及测试 |
+| `tools/harness/` | 通用调度 CLI、SQLite、Linux `job_runner.py`、历史批次接口及测试 |
 | `tools/research-transfer/` | 本机上传与核验 worker、云端源队列及测试 |
 | `tools/codex-notify/` | Windows Codex 对话逐条转发到飞书与开关脚本 |
 | `.codex/` | 角色和 Hook 配置 |

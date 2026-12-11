@@ -317,6 +317,26 @@ def hook(event, root=BATCHES):
         return None
     if not session:
         return None
+    workspace = None
+    if root == BATCHES:
+        workspace = os.environ.get('SCIORCHESTRATOR_WORKSPACE')
+        workspace_pointer = RESEARCH / '.sci-orchestrator-workspace'
+        if not workspace and workspace_pointer.is_file():
+            workspace = workspace_pointer.read_text(encoding='utf-8-sig').strip()
+    if workspace:
+        from scheduler import Scheduler, ScheduleError
+        scheduler = Scheduler(workspace)
+        if scheduler.path.is_file():
+            try:
+                scope = scheduler.context(None, session)
+            except ScheduleError as error:
+                if str(error) != 'Unknown session':
+                    raise
+            else:
+                return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': encode(scope)}}
+            imported = scheduler.root / 'legacy' / 'experiments'
+            if imported.is_dir():
+                root = imported
     matches = []
     groups = {}
     matched = set()
@@ -538,7 +558,7 @@ def group_operation(batch, command, payload):
         return group.summary(db)
 
 
-def shared_claim(pool, batch, payload):
+def shared_claim(pool, batch, payload, *, allow_paused=False):
     payload = dict(payload)
     selected = payload.pop('node', None)
     identifier = payload['identifier']
@@ -562,7 +582,7 @@ def shared_claim(pool, batch, payload):
     with pool.locked() as db, group.locked() as shared:
         if pool.power(db)['target']:
             raise StateError('The pool has drained GPU work')
-        if pool.paused(db):
+        if pool.paused(db) and not allow_paused:
             raise StateError('The resource pool is paused')
         if Pool.member(db, batch.directory.name) is False:
             raise StateError('Enroll this batch before claiming a GPU')

@@ -287,8 +287,6 @@ def coordinator_peer(path, config, peer):
 
 
 def coordinator_sources(path, config, peers):
-    if len(peers) > 9:
-        raise TransferError("TOO_MANY_SOURCES", "Use at most ten transfer sources.")
     sources = [(path, config)]
     for peer in peers:
         source, other = coordinator_peer(path, config, peer)

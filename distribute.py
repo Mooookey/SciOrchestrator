@@ -15,6 +15,7 @@ from tempfile import NamedTemporaryFile
 ROOT = Path(__file__).resolve().parent
 CLOUD = (
     'tools/harness/runner.py',
+    'tools/harness/job_runner.py',
     'tools/research-transfer/cloud.py',
     'tools/research-transfer/ssh_entry.py',
     'tools/research-transfer/transfer.py',

@@ -8,12 +8,9 @@ import re
 import sqlite3
 from uuid import uuid4
 
-from batch_inputs import digest, has_reading, inputs
+from batch_inputs import digest, has_reading, input_path, inputs
+from errors import StateError
 from reading import FAMILY_ROLES, ROLES as CONTEXT_ROLES, reading_for, validate_context_stage
-
-
-class StateError(ValueError):
-    pass
 
 
 class CapacityChanged(StateError):
@@ -140,7 +137,7 @@ class Batch:
             return self.meta(db, 'power')
 
     def frozen_config(self, binding):
-        return json.loads((self.directory / binding['config']).read_text(encoding='utf-8-sig'))
+        return json.loads(input_path(self.directory, binding['config']).read_text(encoding='utf-8-sig'))
 
     def initialize(self, binding, cards):
         modern = 'plan_ref' in binding

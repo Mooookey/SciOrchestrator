@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import time
 
-from state import StateError
+from errors import StateError
 
 
 def transfer_modules():
