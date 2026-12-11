@@ -205,7 +205,7 @@ class Pool:
         if set(roots) - {batch.directory.name for batch in batches}:
             raise StateError('Root overrides must point to open pool batches')
         validated, failures = [], {}
-        host = row['host'] if row else None
+        host = None
         for batch in batches:
             name = batch.directory.name
             old = next((json.loads(entry['config']) for entry in self.rows(db, name)
@@ -282,9 +282,8 @@ class Pool:
         return {**inventory, 'shared_pending_bytes': outstanding, 'shared_readback_bytes': readback}
 
     def pin_host(self, db, node, host):
-        row = db.execute('SELECT host FROM pool_node WHERE id=?', (node['id'],)).fetchone()
-        if row['host'] and row['host'] != host:
-            raise StateError('SSH route reached a different registered host')
+        # The console identity and SSH alias are stable. AutoDL can change its
+        # container hostname when it boots in a different mode.
         self.validate_host(db, node, host)
         db.execute('UPDATE pool_node SET host=? WHERE id=?', (host, node['id']))
 

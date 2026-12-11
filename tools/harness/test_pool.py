@@ -117,6 +117,24 @@ class ResourcePoolTests(unittest.TestCase):
         self.assertEqual([lease['node'] for lease in leases], ['host-1'])
         self.assertTrue(any('occupied' in result for result in results if isinstance(result, str)))
 
+    def test_auto_placement_preserves_a_same_node_reference(self):
+        first, _ = self.create(1, 2)
+        self.enroll(first)
+        reference = self.ready(first, 'reference', ['host-0'])
+        with patch('harness.probe_nodes', side_effect=self.observations):
+            lease = dispatch(first, 'claim', reference)['lease']
+        with first.write() as db:
+            db.execute("UPDATE attempt SET phase='finished',verdict='valid' WHERE lease=?", (lease,))
+            db.execute("UPDATE comparison SET valid=1 WHERE id='reference'")
+        for node in ('host-0', 'host-1'):
+            first.prepare(identifier='variant', exp='READOUT', item='fast', reference='reference',
+                          config=self.config, node=node, commit=self.baseline, variant='variant')
+        with patch('harness.probe_nodes', side_effect=lambda b: self.observations(b, ['host-0'])):
+            with self.assertRaisesRegex(StateError, 'Matching reference'):
+                dispatch(first, 'claim', {**reference, 'identifier': 'variant'})
+        with self.pool.locked() as db:
+            self.pool.pin_host(db, first.binding()['nodes'][0], 'hostname-after-restart')
+
     def test_pool_power_snapshot_recovers_partial_shutdown(self):
         first, _ = self.create(1, 2)
         second, _ = self.create(2, 2)
