@@ -247,10 +247,11 @@ def dispatch(scheduler, batch, operation, payload):
     if operation == 'close':
         from snapshot import legacy_close_check
         legacy_close_check(scheduler, batch)
-    return getattr(scheduler, operation)(batch, **payload)
+    return getattr(scheduler, operation.replace('-', '_'))(batch, **payload)
 
 
-COMMANDS = ('init', 'node', 'queue', 'probe', 'power', 'open', 'prepare', 'assign', 'context', 'reserve',
+COMMANDS = ('init', 'node', 'queue', 'probe', 'power', 'open', 'catalog-state', 'publish-input',
+            'prepare', 'assign', 'context', 'reserve',
             'claim', 'start', 'watch', 'reconcile', 'cancel', 'settle', 'submit-archive', 'archive-wait',
             'release', 'close', 'status', 'export', 'import', 'legacy')
 

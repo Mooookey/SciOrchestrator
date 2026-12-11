@@ -29,6 +29,28 @@ CLI 通过 `--input <JSON 文件>` 或 `--input -` 接收对象。也可设置 `
 
 使用夸克归档的节点还需配置 `outbox`、`transfer_state`、`transfer_instance` 和本机 `transfer_config`。AutoDL 电源另需 `console_instance`。现有 ResearchTransfer 可以通过重复 `--peer-config` 装入来源，凭证仍由 Transfer 的本机配置引用。
 
+## 批次比较清单
+
+`open` 可以额外接收 `allowed_nodes` 和 `catalog`。前者列出本批可预约、领取的已登记节点。后者冻结每族额度和首次比较、公共参考、初始状态及逐项所需证据。两项均可独立使用。重复提交相同清单可以恢复开批流程。
+
+```json
+{
+  "queue": "shared",
+  "allowed_nodes": ["gpu-a", "gpu-b"],
+  "catalog": {
+    "families": [{"id": "F1", "allowance": 2, "items": ["A1"]}],
+    "entries": [
+      {"id": "B0", "family": "F1", "kind": "reference", "state": "ready", "requires": []},
+      {"id": "A1", "family": "F1", "kind": "initial", "state": "waiting_dependencies", "requires": ["model", "timing"]}
+    ]
+  }
+}
+```
+
+- `status --batch` 返回原始族清单及每条比较的当前状态。未准备项显示 `waiting_implementation`、`waiting_authorization`、`waiting_dependencies` 或 `ready`，已冻结作业显示 `prepared`。每项的 `missing` 列出缺失证据，`evidence_nodes` 列出已发布同机证据的节点交集。实施和授权交接后，以 `catalog-state {identifier,state}` 更新尚未准备的项。
+- `publish-input {token,path,sha256,lease?,node?}` 在本批发布证据。使用已结算产物时填写其原 `lease`，控制器检查有效结算、归档回执及源件留存，并保护该引用直至使用批关闭。跨批共同输入向各使用批分别发布。两节点文件路径与内容均相同的输入可用同一份可移植绑定。实测计时等同机证据用同一 token 在各节点分别发布，带上准确的 `node`。
+- `prepare {identifier,job,node?}` 只冻结就绪项。传入 `node` 可固定执行节点，`status.prepared_nodes` 保存实际绑定。有同机依赖时指定目标节点。控制器把已登记路径、内容摘要和原租约合入 `job.inputs`，runner 启动时逐文件核验。批次节点范围和单项绑定在预约、领取时生效。暂停共享队列可以阻止后续领取，原租约继续使用 `start`、`watch` 和归档接口。
+
 ## 运行接口
 
 1. `prepare {identifier,job}` 冻结比较。 `job.steps` 是有序步骤，各项填写唯一 `name`、`argv`，可填相对输出目录的 `outputs`。参数支持 `{output}`、`{source}` 和 `{lease}`。可填 `env`，或者用 `repository` 与完整 `commit` 为每个 attempt 建独立 checkout。 `inputs` 填绝对 `path`、`sha256` 及可选的源 `lease`。用 `output_bytes`、`package_bytes` 表达源盘预算；`artifacts` 指定相对输出目录的入包文件。

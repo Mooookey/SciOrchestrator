@@ -47,6 +47,13 @@ CREATE TABLE IF NOT EXISTS node(id TEXT PRIMARY KEY, config TEXT NOT NULL, state
     revision INTEGER NOT NULL, power TEXT);
 CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY, mode TEXT NOT NULL, paused INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS batch(id TEXT PRIMARY KEY, queue TEXT REFERENCES queue, closed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS batch_plan(batch TEXT PRIMARY KEY REFERENCES batch, catalog TEXT, allowed_nodes TEXT);
+CREATE TABLE IF NOT EXISTS catalog_state(batch TEXT REFERENCES batch_plan, comparison TEXT, state TEXT NOT NULL,
+    PRIMARY KEY(batch,comparison));
+CREATE TABLE IF NOT EXISTS catalog_input(batch TEXT REFERENCES batch_plan, token TEXT, node TEXT,
+    source TEXT NOT NULL, PRIMARY KEY(batch,token,node));
+CREATE TABLE IF NOT EXISTS prepared_node(batch TEXT REFERENCES batch, comparison TEXT, node TEXT REFERENCES node,
+    PRIMARY KEY(batch,comparison));
 CREATE TABLE IF NOT EXISTS routing(batch TEXT REFERENCES batch, comparison TEXT, queue TEXT NOT NULL REFERENCES queue,
     PRIMARY KEY(batch,comparison));
 CREATE TABLE IF NOT EXISTS reservation(node TEXT PRIMARY KEY REFERENCES node, batch TEXT REFERENCES batch,
@@ -77,6 +84,110 @@ CREATE TABLE ledger.attempt(lease TEXT PRIMARY KEY, comparison TEXT NOT NULL REF
 
 ACTIVE = ('leased', 'running', 'unknown')
 TERMINAL = ('finished', 'failed', 'cancelled')
+CATALOG_STATES = ('waiting_implementation', 'waiting_dependencies', 'waiting_authorization', 'ready')
+
+
+def unique_list(value, label, validate):
+    if not isinstance(value, list):
+        raise ScheduleError(f'{label} must be a list')
+    for item in value:
+        validate(item)
+    if len(set(value)) != len(value):
+        raise ScheduleError(f'Duplicate {label}')
+    return value
+
+
+def token_name(value):
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ScheduleError('Evidence tokens must be nonempty printable strings')
+    return value
+
+
+def validate_catalog(catalog):
+    if not isinstance(catalog, dict) or not all(isinstance(catalog.get(k), list) for k in ('families', 'entries')):
+        raise ScheduleError('Supply catalog families and entries as lists')
+    families, initial, entries = set(), {}, {}
+    for family in catalog['families']:
+        identifier = name(family['id'])
+        items = unique_list(family['items'], 'family items', name)
+        integer(family['allowance'], 'family allowance', len(items))
+        if identifier in families or any(item in initial for item in items):
+            raise ScheduleError('Duplicate family or initial comparison')
+        families.add(identifier)
+        initial.update(dict.fromkeys(items, identifier))
+    for entry in catalog['entries']:
+        identifier = name(entry['id'])
+        if identifier in entries or entry['family'] not in families:
+            raise ScheduleError('Duplicate catalog entry or unknown family')
+        if entry['kind'] not in ('initial', 'reference') or entry['state'] not in CATALOG_STATES:
+            raise ScheduleError('Invalid catalog kind or state')
+        unique_list(entry['requires'], 'required evidence', token_name)
+        entries[identifier] = entry
+    if initial != {k: v['family'] for k, v in entries.items() if v['kind'] == 'initial'}:
+        raise ScheduleError('Catalog initial entries must match the family item lists')
+    return catalog
+
+
+def batch_plan(db, batch):
+    row = db.execute('SELECT catalog,allowed_nodes FROM batch_plan WHERE batch=?', (batch,)).fetchone()
+    return {key: json.loads(row[key]) for key in row.keys() if row[key] is not None} if row else {}
+
+
+def fixed_node(db, batch, identifier):
+    row = db.execute('SELECT node FROM prepared_node WHERE batch=? AND comparison=?', (batch, identifier)).fetchone()
+    return row[0] if row else None
+
+
+def check_host(plan, node, job, pinned=None):
+    if 'allowed_nodes' in plan and node not in plan['allowed_nodes']:
+        raise ScheduleError(f'Node {node} is outside the allowed batch nodes')
+    if 'catalog' in plan and any(item.get('node', node) != node for item in job.get('inputs', [])):
+        raise ScheduleError(f'Required input is bound to another node than {node}')
+    if pinned is not None and pinned != node:
+        raise ScheduleError(f'Comparison is pinned to {pinned}')
+
+
+def catalog_inputs(db, batch):
+    return [dict(token=row['token'], **json.loads(row['source'])) for row in db.execute(
+        'SELECT token,source FROM catalog_input WHERE batch=? ORDER BY token,node', (batch,))]
+
+
+def catalog_entries(db, batch, catalog, sources):
+    states = dict(db.execute('SELECT comparison,state FROM catalog_state WHERE batch=?', (batch,)))
+    locations = {}
+    for source in sources:
+        locations.setdefault(source['token'], set()).add(source.get('node'))
+    for entry in catalog['entries']:
+        state = states.get(entry['id'], entry['state'])
+        missing = [token for token in entry['requires'] if token not in locations]
+        scoped = [locations[token] for token in entry['requires'] if token in locations and None not in locations[token]]
+        nodes = set.intersection(*scoped) if scoped else None
+        if state in ('ready', 'waiting_dependencies') and entry['requires']:
+            state = 'waiting_dependencies' if missing or nodes == set() else 'ready'
+        yield {**entry, 'state': state, 'missing': missing, 'evidence_nodes': sorted(nodes) if scoped else None}
+
+
+def bind_inputs(job, entry, sources, node):
+    inputs = [dict(item) for item in job.get('inputs', [])]
+    if entry['state'] != 'ready':
+        raise ScheduleError(f"Comparison {entry['id']} is {entry['state']}: {entry['missing']}")
+    for token in entry['requires']:
+        matches = {s.get('node'): s for s in sources if s['token'] == token}
+        source = matches.get(node) or matches.get(None)
+        if source is None:
+            raise ScheduleError(f'Select a matching prepare node for evidence {token}')
+        fact = {k: source[k] for k in ('path', 'sha256', 'lease', 'node') if k in source}
+        for item in inputs:
+            if item['path'] == fact['path']:
+                if any(item[k] != value for k, value in fact.items() if k in item):
+                    raise ScheduleError(f'Job input conflicts with catalog evidence {token}')
+                item.update(fact)
+                break
+        else:
+            inputs.append(fact)
+    if len({item['node'] for item in inputs if 'node' in item}) > 1:
+        raise ScheduleError('Required inputs are bound to incompatible nodes')
+    return {**job, 'inputs': inputs} if inputs else job
 
 
 def one(db, sql, args, label):
@@ -203,14 +314,83 @@ class Scheduler:
         tables = ['occupancy', 'reservation', *(['pending_storage'] if include_storage else [])]
         return any(db.execute(f'SELECT 1 FROM {table} WHERE node=?', (node,)).fetchone() for table in tables)
 
-    def open(self, batch, queue=None):
+    def open(self, batch, queue=None, catalog=None, allowed_nodes=None):
+        if catalog is not None:
+            validate_catalog(catalog)
+        if allowed_nodes is not None and not unique_list(allowed_nodes, 'allowed nodes', name):
+            raise ScheduleError('Supply at least one allowed node')
+        policy = {k: v for k, v in (('catalog', catalog), ('allowed_nodes', allowed_nodes)) if v is not None}
         with self.transaction(batch, create=True) as db:
-            if not db.execute('SELECT 1 FROM batch WHERE id=?', (batch,)).fetchone():
-                for statement in LEDGER.strip().split(';'):
-                    if statement.strip():
-                        db.execute(statement)
-                db.execute('INSERT INTO batch(id,queue) VALUES (?,?)', (batch, queue))
+            if db.execute('SELECT 1 FROM batch WHERE id=?', (batch,)).fetchone():
+                frozen = batch_plan(db, batch)
+                if any(frozen.get(key) != value for key, value in policy.items()):
+                    raise ScheduleError('The batch catalog and allowed nodes are frozen at open')
+                return {'batch': batch}
+            for host in allowed_nodes or ():
+                one(db, 'SELECT 1 FROM node WHERE id=?', (host,), 'allowed node')
+            for statement in LEDGER.strip().split(';'):
+                if statement.strip():
+                    db.execute(statement)
+            db.execute('INSERT INTO batch(id,queue) VALUES (?,?)', (batch, queue))
+            if policy:
+                db.execute('INSERT INTO batch_plan VALUES (?,?,?)', (batch, encode(catalog) if catalog is not None
+                           else None, encode(allowed_nodes) if allowed_nodes is not None else None))
         return {'batch': batch}
+
+    def catalog_state(self, batch, identifier, state):
+        if state not in CATALOG_STATES:
+            raise ScheduleError('Invalid catalog state')
+        with self.transaction(batch) as db:
+            self.batch_open(db, batch)
+            catalog = batch_plan(db, batch).get('catalog')
+            if not catalog or not any(entry['id'] == identifier for entry in catalog['entries']):
+                raise ScheduleError('Unknown catalog comparison')
+            if db.execute('SELECT 1 FROM ledger.comparison WHERE id=?', (identifier,)).fetchone():
+                raise ScheduleError('A prepared comparison is frozen')
+            db.execute('INSERT OR REPLACE INTO catalog_state VALUES (?,?,?)', (batch, identifier, state))
+        return {'comparison': identifier, 'state': state}
+
+    def published_source_batch(self, db, lease):
+        if db.execute('SELECT 1 FROM reclaiming WHERE lease=?', (lease,)).fetchone():
+            raise ScheduleError('Input lease is being reclaimed or has been released')
+        for (source_batch,) in db.execute('SELECT id FROM batch ORDER BY id'):
+            path = self.root / 'batches' / (source_batch + '.sqlite3')
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as ledger:
+                row = ledger.execute('SELECT verdict,receipt,released FROM attempt WHERE lease=?', (lease,)).fetchone()
+            if row:
+                if row[0] != 'valid' or not row[1] or row[2]:
+                    raise ScheduleError('Publish a retained, valid source lease with a recorded archive receipt')
+                return source_batch
+        raise ScheduleError('Unknown source lease')
+
+    def publish_input(self, batch, token, path, sha256, lease=None, node=None):
+        token_name(token)
+        source = {'path': absolute(path), 'sha256': sha256}
+        if not isinstance(sha256, str) or not re.fullmatch('[0-9a-f]{64}', sha256):
+            raise ScheduleError('Supply the source SHA-256 digest')
+        with self.transaction(batch) as db:
+            self.batch_open(db, batch)
+            plan = batch_plan(db, batch)
+            if 'catalog' not in plan:
+                raise ScheduleError('Publish inputs to a batch with a catalog')
+            if node is not None:
+                one(db, 'SELECT 1 FROM node WHERE id=?', (name(node),), 'node')
+                check_host(plan, node, {})
+                source['node'] = node
+            if lease is not None:
+                source['source_batch'] = self.published_source_batch(db, name(lease))
+                source['lease'] = lease
+            args = (batch, token, node or '')
+            for (location,) in db.execute('SELECT node FROM catalog_input WHERE batch=? AND token=?', args[:2]):
+                if bool(location) != bool(node):
+                    raise ScheduleError('A token must use either portable or node-specific evidence')
+            old = db.execute('SELECT source FROM catalog_input WHERE batch=? AND token=? AND node=?', args).fetchone()
+            if old and old[0] != encode(source):
+                raise ScheduleError('Published catalog input is frozen')
+            db.execute('INSERT OR IGNORE INTO catalog_input VALUES (?,?,?,?)', (*args, encode(source)))
+            if lease is not None:
+                db.execute('INSERT OR IGNORE INTO artifact_ref VALUES (?,?,?)', (lease, batch, '@catalog'))
+        return {'token': token, **source}
 
     @staticmethod
     def batch_open(db, batch):
@@ -291,12 +471,27 @@ class Scheduler:
                         'SELECT batch,comparison FROM routing WHERE queue=?', (id,))],
                     'reservations': [dict(r) for r in db.execute('SELECT * FROM reservation WHERE queue=?', (id,))]}
 
-    def prepare(self, batch, identifier, job):
+    def prepare(self, batch, identifier, job, node=None):
         name(identifier)
-        payload = encode(recipe(job))
         with self.transaction(batch) as db:
             self.batch_open(db, batch)
             old = db.execute('SELECT recipe FROM ledger.comparison WHERE id=?', (identifier,)).fetchone()
+            pinned = fixed_node(db, batch, identifier)
+            if old and node is not None and pinned != node:
+                raise ScheduleError('The prepared node binding is frozen')
+            node = node if node is not None else pinned
+            plan = batch_plan(db, batch)
+            if 'catalog' in plan:
+                sources = catalog_inputs(db, batch)
+                entries = catalog_entries(db, batch, plan['catalog'], sources)
+                entry = next((item for item in entries if item['id'] == identifier), None)
+                if entry is None:
+                    raise ScheduleError('Unknown catalog comparison')
+                job = bind_inputs(job, entry, sources, node)
+            if node is not None:
+                one(db, 'SELECT 1 FROM node WHERE id=?', (name(node),), 'node')
+                check_host(plan, node, job)
+            payload = encode(recipe(job))
             if old and old[0] != payload:
                 raise ScheduleError('Comparison is frozen. Prepare a different identifier for a changed recipe')
             for item in job.get('inputs', []):
@@ -306,6 +501,8 @@ class Scheduler:
                     db.execute('INSERT OR IGNORE INTO artifact_ref VALUES (?,?,?)',
                                (item['lease'], batch, identifier))
             db.execute('INSERT OR IGNORE INTO ledger.comparison VALUES (?,?)', (identifier, payload))
+            if node is not None:
+                db.execute('INSERT OR IGNORE INTO prepared_node VALUES (?,?,?)', (batch, identifier, node))
         return {'comparison': identifier}
 
     def assign(self, batch, role, session, comparison=None, lease=None, version=None):
@@ -386,7 +583,8 @@ class Scheduler:
                 return {'cancelled': bool(db.execute('DELETE FROM reservation WHERE node=? AND batch=? AND comparison=?',
                                                       (node, batch, identifier)).rowcount)}
             self.batch_open(db, batch)
-            one(db, 'SELECT 1 FROM ledger.comparison WHERE id=?', (identifier,), 'comparison')
+            job = one(db, 'SELECT recipe FROM ledger.comparison WHERE id=?', (identifier,), 'comparison')
+            check_host(batch_plan(db, batch), node, json.loads(job[0]), fixed_node(db, batch, identifier))
             one(db, "SELECT 1 FROM node WHERE id=? AND state='active'", (node,), 'active node')
             queue = self.route_queue(db, batch, identifier)
             if queue['mode'] != 'exclusive':
@@ -418,9 +616,12 @@ class Scheduler:
                 original = json.loads(old['request'])
                 if queue['mode'] != original['mode']:
                     raise ScheduleError('Retry needs the original isolation mode')
+            plan = batch_plan(db, batch)
+            pinned = fixed_node(db, batch, identifier)
             for facts in observations:
                 host = facts['node']
                 try:
+                    check_host(plan, host, job, pinned)
                     self.admit(db, host, batch, identifier, queue, job, peak_mib, facts, old)
                 except ScheduleError as error:
                     errors[host] = str(error)
@@ -604,8 +805,19 @@ class Scheduler:
                       'reservations': [dict(r) for r in db.execute('SELECT * FROM reservation ORDER BY node')]}
             if batch:
                 result['comparisons'] = [r[0] for r in db.execute('SELECT id FROM ledger.comparison ORDER BY id')]
+                pinned = dict(db.execute('SELECT comparison,node FROM prepared_node WHERE batch=?', (batch,)))
+                if pinned:
+                    result['prepared_nodes'] = pinned
                 result['attempts'] = [self.attempt_view(r) for r in db.execute(
                     'SELECT * FROM ledger.attempt ORDER BY comparison,number')]
+                result.update(batch_plan(db, batch))
+                if 'catalog' in result:
+                    catalog = result['catalog']
+                    sources = catalog_inputs(db, batch)
+                    prepared = set(result['comparisons'])
+                    entries = [dict(entry, state='prepared') if entry['id'] in prepared else entry
+                               for entry in catalog_entries(db, batch, catalog, sources)]
+                    result['catalog'] = {**catalog, 'entries': entries, 'inputs': sources}
         return result
 
     def close(self, batch):
