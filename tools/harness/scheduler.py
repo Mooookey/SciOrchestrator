@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS batch(id TEXT PRIMARY KEY, queue TEXT REFERENCES queu
 CREATE TABLE IF NOT EXISTS batch_plan(batch TEXT PRIMARY KEY REFERENCES batch, catalog TEXT, allowed_nodes TEXT);
 CREATE TABLE IF NOT EXISTS catalog_state(batch TEXT REFERENCES batch_plan, comparison TEXT, state TEXT NOT NULL,
     PRIMARY KEY(batch,comparison));
+CREATE TABLE IF NOT EXISTS catalog_coverage(batch TEXT REFERENCES batch_plan, comparison TEXT, finding TEXT NOT NULL,
+    PRIMARY KEY(batch,comparison));
 CREATE TABLE IF NOT EXISTS catalog_input(batch TEXT REFERENCES batch_plan, token TEXT, node TEXT,
     source TEXT NOT NULL, PRIMARY KEY(batch,token,node));
 CREATE TABLE IF NOT EXISTS prepared_node(batch TEXT REFERENCES batch, comparison TEXT, node TEXT REFERENCES node,
@@ -163,19 +165,29 @@ def catalog_inputs(db, batch):
 
 def catalog_entries(db, batch, catalog, sources):
     states = dict(db.execute('SELECT comparison,state FROM catalog_state WHERE batch=?', (batch,)))
+    covered = {row[0] for row in db.execute('SELECT comparison FROM catalog_coverage WHERE batch=?', (batch,))}
     locations = {}
     for source in sources:
         locations.setdefault(source['token'], set()).add(source.get('node'))
     derived = [json.loads(row[0]) for row in db.execute(
         'SELECT entry FROM catalog_derived WHERE batch=? ORDER BY comparison', (batch,))]
     for entry in (*catalog['entries'], *derived):
-        state = states.get(entry['id'], entry['state'])
+        state = 'covered' if entry['id'] in covered else states.get(entry['id'], entry['state'])
         missing = [token for token in entry['requires'] if token not in locations]
         scoped = [locations[token] for token in entry['requires'] if token in locations and None not in locations[token]]
         nodes = set.intersection(*scoped) if scoped else None
         if state in ('ready', 'waiting_dependencies') and entry['requires']:
             state = 'waiting_dependencies' if missing or nodes == set() else 'ready'
         yield {**entry, 'state': state, 'missing': missing, 'evidence_nodes': sorted(nodes) if scoped else None}
+
+
+def catalog_completions(db, batch):
+    completions = {row['comparison']: {'outcome': 'valid', 'lease': row['lease'], 'evidence': row['evidence']}
+                   for row in db.execute("""SELECT comparison,lease,evidence FROM ledger.attempt
+                                           WHERE verdict='valid' ORDER BY number""")}
+    completions.update((comparison, json.loads(finding)) for comparison, finding in db.execute(
+        'SELECT comparison,finding FROM catalog_coverage WHERE batch=?', (batch,)))
+    return completions
 
 
 def bind_inputs(job, entry, sources, node):
@@ -356,23 +368,72 @@ class Scheduler:
             catalog = batch_plan(db, batch).get('catalog')
             if not catalog or not any(entry['id'] == identifier for entry in catalog['entries']):
                 raise ScheduleError('Unknown catalog comparison')
-            if db.execute('SELECT 1 FROM ledger.comparison WHERE id=?', (identifier,)).fetchone():
-                raise ScheduleError('A prepared comparison is frozen')
+            if (db.execute('SELECT 1 FROM ledger.comparison WHERE id=?', (identifier,)).fetchone() or
+                    db.execute('SELECT 1 FROM catalog_coverage WHERE batch=? AND comparison=?',
+                               (batch, identifier)).fetchone()):
+                raise ScheduleError('A prepared or covered comparison is frozen')
             db.execute('INSERT OR REPLACE INTO catalog_state VALUES (?,?,?)', (batch, identifier, state))
         return {'comparison': identifier, 'state': state}
 
-    def published_source_batch(self, db, lease):
+    def published_source_batch(self, db, lease, independent_of=None):
         if db.execute('SELECT 1 FROM reclaiming WHERE lease=?', (lease,)).fetchone():
             raise ScheduleError('Input lease is being reclaimed or has been released')
         for (source_batch,) in db.execute('SELECT id FROM batch ORDER BY id'):
             path = self.root / 'batches' / (source_batch + '.sqlite3')
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as ledger:
-                row = ledger.execute('SELECT verdict,receipt,released FROM attempt WHERE lease=?', (lease,)).fetchone()
+                row = ledger.execute('SELECT verdict,receipt,released,request FROM attempt WHERE lease=?',
+                                     (lease,)).fetchone()
             if row:
                 if row[0] != 'valid' or not row[1] or row[2]:
                     raise ScheduleError('Publish a retained, valid source lease with a recorded archive receipt')
+                if independent_of and independent_of in json.loads(row[3])['executors']:
+                    raise ScheduleError('Coverage requires an independent analysis session')
                 return source_batch
         raise ScheduleError('Unknown source lease')
+
+    def coverage(self, batch, identifier, session, outcome, evidence, source_lease=None):
+        if outcome not in ('baseline-covered', 'inapplicable') or not isinstance(evidence, str) or not evidence.strip():
+            raise ScheduleError('Supply a coverage outcome and evidence reference')
+        if (outcome == 'baseline-covered') != (source_lease is not None):
+            raise ScheduleError('Supply a source lease only for baseline coverage')
+        name(identifier)
+        name(session)
+        from dispatch_queue import bind_analysis
+        with self.transaction(batch) as db:
+            self.batch_open(db, batch)
+            catalog = batch_plan(db, batch).get('catalog', {})
+            entry = next((row for row in catalog.get('entries', []) if row['id'] == identifier
+                          and row['kind'] == 'initial'), None)
+            key = batch, identifier
+            state = db.execute('SELECT state FROM catalog_state WHERE batch=? AND comparison=?', key).fetchone()
+            if not entry or (state[0] if state else entry['state']) == 'waiting_authorization':
+                raise ScheduleError('Coverage requires an authorized initial comparison')
+            registered = db.execute('SELECT batch FROM session_batch WHERE session=?', (session,)).fetchone()
+            if registered and registered[0] != batch:
+                raise ScheduleError('Use a separate session for another batch')
+            if (session.startswith('dispatch-controller-') or db.execute(
+                    "SELECT 1 FROM ledger.assignment WHERE role='execute' AND session=?", (session,)).fetchone()):
+                raise ScheduleError('Coverage requires an independent analysis session')
+            db.execute('INSERT OR IGNORE INTO session_batch VALUES (?,?)', (session, batch))
+            bind_analysis(db, session, entry['family'])
+            finding = {'outcome': outcome, 'evidence': evidence, 'session': session}
+            if source_lease is not None:
+                finding.update(source_lease=name(source_lease), source_batch=self.published_source_batch(
+                    db, source_lease, independent_of=session))
+            old = db.execute('SELECT finding FROM catalog_coverage WHERE batch=? AND comparison=?', key).fetchone()
+            if old and old[0] != encode(finding):
+                raise ScheduleError('Comparison coverage is already recorded')
+            if (db.execute("SELECT 1 FROM ledger.attempt WHERE comparison=? AND (verdict IS NULL OR verdict='valid')",
+                           (identifier,)).fetchone() or db.execute(
+                               'SELECT 1 FROM dispatch_job WHERE batch=? AND comparison=? AND lease IS NULL',
+                               key).fetchone() or db.execute(
+                                   'SELECT 1 FROM reservation WHERE batch=? AND comparison=?', key).fetchone()):
+                raise ScheduleError('Comparison has a pending run or a valid settlement')
+            db.execute('INSERT OR IGNORE INTO catalog_coverage VALUES (?,?,?)', (*key, encode(finding)))
+            if source_lease is not None:
+                db.execute('INSERT OR IGNORE INTO artifact_ref VALUES (?,?,?)',
+                           (source_lease, batch, '@coverage:' + identifier))
+        return {'comparison': identifier, **finding}
 
     def publish_input(self, batch, token, path, sha256, lease=None, node=None):
         token_name(token)
@@ -530,6 +591,8 @@ class Scheduler:
                 raise ScheduleError('Use a separate session for another batch')
             db.execute('INSERT OR IGNORE INTO session_batch VALUES (?,?)', (session, batch))
             if role == 'execute':
+                if db.execute('SELECT 1 FROM session_family WHERE session=?', (session,)).fetchone():
+                    raise ScheduleError('Use a separate execution session')
                 one(db, 'SELECT 1 FROM ledger.comparison WHERE id=?', (subject,), 'comparison')
             else:
                 attempt = one(db, 'SELECT phase,request,comparison FROM ledger.attempt WHERE lease=?',
@@ -604,6 +667,7 @@ class Scheduler:
                 return {'cancelled': bool(db.execute('DELETE FROM reservation WHERE node=? AND batch=? AND comparison=?',
                                                       (node, batch, identifier)).rowcount)}
             self.batch_open(db, batch)
+            self.require_uncovered(db, batch, identifier)
             job = one(db, 'SELECT recipe FROM ledger.comparison WHERE id=?', (identifier,), 'comparison')
             check_host(batch_plan(db, batch), node, json.loads(job[0]), fixed_node(db, batch, identifier))
             one(db, "SELECT 1 FROM node WHERE id=? AND state='active'", (node,), 'active node')
@@ -621,6 +685,7 @@ class Scheduler:
         errors = {}
         with self.transaction(batch) as db:
             self.batch_open(db, batch)
+            self.require_uncovered(db, batch, identifier)
             from dispatch_queue import admit_dispatch, check_capacity, record_dispatch
             queued = db.execute('SELECT * FROM dispatch_job WHERE batch=? AND comparison=?',
                                 (batch, identifier)).fetchone()
@@ -695,6 +760,11 @@ class Scheduler:
                                    (item['lease'], batch, identifier))
                 return {key: request[key] for key in ('lease', 'node', 'gpu_uuid', 'queue', 'mode', 'peak_mib')}
         raise ScheduleError(encode({'comparison': identifier, 'failures': errors}))
+
+    @staticmethod
+    def require_uncovered(db, batch, identifier):
+        if db.execute('SELECT 1 FROM catalog_coverage WHERE batch=? AND comparison=?', (batch, identifier)).fetchone():
+            raise ScheduleError('The comparison already has a coverage finding')
 
     @staticmethod
     def admit(db, host, batch, identifier, queue, job, peak, facts, old):
@@ -858,8 +928,14 @@ class Scheduler:
                     catalog = result['catalog']
                     sources = catalog_inputs(db, batch)
                     prepared = set(result['comparisons'])
-                    entries = [dict(entry, state='prepared') if entry['id'] in prepared else entry
-                               for entry in catalog_entries(db, batch, catalog, sources)]
+                    completions = catalog_completions(db, batch)
+                    entries = []
+                    for entry in catalog_entries(db, batch, catalog, sources):
+                        identifier = entry['id']
+                        if identifier in prepared and entry['state'] != 'covered':
+                            entry['state'] = 'prepared'
+                        entry['completion'] = completions.get(identifier)
+                        entries.append(entry)
                     result['catalog'] = {**catalog, 'entries': entries, 'inputs': sources}
         return result
 
@@ -870,6 +946,16 @@ class Scheduler:
                     or any(db.execute(f'SELECT 1 FROM {table} WHERE batch=?', (batch,)).fetchone()
                            for table in ('occupancy', 'reservation', 'pending_storage'))):
                 raise ScheduleError('Batch still has queued jobs, runs, reservations or unprocessed archives')
+            catalog = batch_plan(db, batch).get('catalog')
+            if catalog:
+                completed = catalog_completions(db, batch)
+                states = dict(db.execute('SELECT comparison,state FROM catalog_state WHERE batch=?', (batch,)))
+                missing = [item['id'] for item in catalog['entries']
+                           if item['kind'] == 'initial' and item['id'] not in completed
+                           and states.get(item['id'], item['state']) != 'waiting_authorization']
+                if missing:
+                    raise ScheduleError(f'{len(missing)} initial comparisons lack settlement or coverage: '
+                                        + ', '.join(missing[:10]))
             db.execute('DELETE FROM artifact_ref WHERE batch=?', (batch,))
             db.execute('DELETE FROM routing WHERE batch=?', (batch,))
             db.execute('UPDATE batch SET closed=1,queue=NULL WHERE id=?', (batch,))

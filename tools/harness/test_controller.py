@@ -207,11 +207,11 @@ class Dispatching(unittest.TestCase):
         self.scheduler.archive_state('test', a, receipt={'id': 'pkg'})
         self.scheduler.publish_input('test', 'model', '/runs/A/model', 'a'*64, a, 'small')
         self.scheduler.prepare('test', 'C', self.job, node='small')
-        with self.assertRaisesRegex(ScheduleError, 'Timed runs require exclusive'):
-            self.command('enqueue', items=[self.item('C', timed=True)])
+        with self.assertRaisesRegex(ScheduleError, 'published evidence on the prepared node'):
+            self.command('enqueue', items=[self.item('C', timed=True, timing_token='unrelated')])
         with self.assertRaisesRegex(ScheduleError, 'No candidate matches'):
-            self.command('enqueue', items=[self.item('C', candidates=['large'], isolation='exclusive', timing_token='model')])
-        self.command('enqueue', items=[self.item('C', isolation='exclusive', timing_token='model')])
+            self.command('enqueue', items=[self.item('C', candidates=['large'], timing_token='model')])
+        self.command('enqueue', items=[self.item('C', timed=True, timing_token='model')])
         control.wake.set()
         b = next(e['lease'] for e in emitted if e.get('comparison') == 'B')
         self.runner.event(b, 'finished', output='/runs/B')
@@ -220,12 +220,42 @@ class Dispatching(unittest.TestCase):
             self.scheduler.assign('test', 'analysis', 'analysis-first', lease=b)
         second = self.scheduler.assign('test', 'analysis', 'analysis-second', lease=b)
         self.assertEqual(self.scheduler.context(None, second['session'])['family'], 'second')
-        self.assertFalse(any(e.get('comparison') == 'C' for e in emitted))
-        self.scheduler.queue('move', 'timed', comparisons=[{'batch': 'test', 'comparison': 'C'}])
-        control.wake.set()
         self.assertTrue(self.runner.wait_for(lambda: any(e.get('comparison') == 'C' for e in emitted)))
         c = next(e for e in emitted if e.get('comparison') == 'C')
-        self.assertEqual((c['node'], c['mode']), ('small', 'exclusive'))
+        self.assertEqual((c['node'], c['mode']), ('small', 'shared'))
+
+    def test_catalog_coverage_requires_independent_evidence_and_protects_source(self):
+        self.open([('source', 'first', [])], batch='source')
+        self.open([('duplicate', 'first', []), ('unsupported', 'second', [])])
+        self.scheduler.prepare('source', 'source', self.job)
+        self.scheduler.assign('source', 'execute', 'executor', comparison='source')
+        lease = self.scheduler.claim('source', 'source', 'executor', 1, 4000,
+                                     self.probe(self.scheduler, ['large']))['lease']
+        self.scheduler.observe('source', lease, {'status': 'finished', 'events': [
+            {'lease': lease, 'seq': 1, 'kind': 'finished'}]})
+        analyst = self.scheduler.assign('source', 'analysis', 'source-analyst', lease=lease)
+        self.scheduler.settle('source', lease, 'source-analyst', analyst['version'], 'valid', 'source.md')
+        with self.assertRaisesRegex(ScheduleError, 'lack settlement or coverage'):
+            self.scheduler.close('test')
+        with self.assertRaisesRegex(ScheduleError, 'archive receipt'):
+            self.scheduler.coverage('test', 'duplicate', 'analysis-first', 'baseline-covered', 'match.md', lease)
+        self.scheduler.archive_state('source', lease, package={'size': 1})
+        self.scheduler.archive_state('source', lease, receipt={'id': 'pkg'})
+        finding = self.scheduler.coverage('test', 'duplicate', 'analysis-first', 'baseline-covered', 'match.md', lease)
+        self.assertEqual(finding['source_batch'], 'source')
+        entries = {entry['id']: entry for entry in self.scheduler.status('test')['catalog']['entries']}
+        self.assertEqual(entries['duplicate']['state'], 'covered')
+        self.assertEqual(entries['duplicate']['completion']['source_lease'], lease)
+        self.assertIsNone(entries['unsupported']['completion'])
+        with self.assertRaisesRegex(ScheduleError, 'covered'):
+            self.scheduler.prepare('test', 'duplicate', self.job)
+        with self.assertRaisesRegex(ScheduleError, 'another family'):
+            self.scheduler.coverage('test', 'unsupported', 'analysis-first', 'inapplicable', 'limit.md')
+        self.scheduler.coverage('test', 'unsupported', 'analysis-second', 'inapplicable', 'limit.md')
+        with self.assertRaisesRegex(ScheduleError, 'active references'):
+            self.scheduler.archive_state('source', lease, reclaim=True)
+        self.scheduler.close('test')
+        self.scheduler.archive_state('source', lease, reclaim=True)
 
     def test_sixteen_listeners_resume_one_lease_and_fill_after_disconnect(self):
         for host in ('small', 'large'):

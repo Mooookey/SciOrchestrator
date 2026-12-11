@@ -49,6 +49,7 @@ CLI 通过 `--input <JSON 文件>` 或 `--input -` 接收对象。也可设置 `
 
 - `status --batch` 返回原始族清单及每条比较的当前状态。未准备项显示 `waiting_implementation`、`waiting_authorization`、`waiting_dependencies` 或 `ready`，已冻结作业显示 `prepared`。每项的 `missing` 列出缺失证据，`evidence_nodes` 列出已发布同机证据的节点交集。实施和授权交接后，以 `catalog-state {identifier,state}` 更新尚未准备的项。
 - `publish-input {token,path,sha256,lease?,node?}` 在本批发布证据。使用已结算产物时填写其原 `lease`，控制器检查有效结算、归档回执及源件留存，并保护该引用直至使用批关闭。跨批共同输入向各使用批分别发布。两节点文件路径与内容均相同的输入可用同一份可移植绑定。实测计时等同机证据用同一 token 在各节点分别发布，带上准确的 `node`。
+- `coverage {identifier,session,outcome,evidence,source_lease?}` 由独立分析会话登记获准首轮项的实测复用或适用限制。`baseline-covered` 需提供已有效结算、已核验归档且仍留存源件的 `source_lease`，`inapplicable` 需提供限制证据。`status.catalog.entries[].completion` 区分实跑结算、覆盖结论和未覆盖。首轮完整覆盖后才可结批。
 - `prepare {identifier,job,node?}` 只冻结就绪项。传入 `node` 可固定执行节点，`status.prepared_nodes` 保存实际绑定。有同机依赖时指定目标节点。控制器把已登记路径、内容摘要和原租约合入 `job.inputs`，runner 启动时逐文件核验。批次节点范围和单项绑定在预约、领取时生效。暂停共享队列可以阻止后续领取，原租约继续使用 `start`、`watch` 和归档接口。
 
 ## 运行接口
@@ -67,7 +68,7 @@ CLI 通过 `--input <JSON 文件>` 或 `--input -` 接收对象。也可设置 `
 |---|---|
 | `approve` | 指定 `--batch`，填写 `family`、完整 `commit`、`reviewer` 和审查证据引用 `evidence`。基线也登记批准依据。 |
 | `register-derived` | 指定 `--batch`，填写 `identifier`、`family`、同族已独立结算的 `prior_lease`、授权引用 `authorization` 和证据 token 列表 `requires`。原定比较优先保留额度。之后照常 `prepare`，再显式入队。 |
-| `enqueue` | 指定 `--batch`，提交有序的 `items`。每项填写 `identifier`、准备和提交该作业的执行会话 `session`、`node` 或有序 `candidates`、`peak_mib` 和 `isolation`。需要测量计时时填 `timed:true` 并使用 `exclusive`。有同机配对要求时填 `timing_token`，该 token 必须出现在比较的 `requires` 中，且已在 `prepare` 绑定的节点发布。 |
+| `enqueue` | 指定 `--batch`，提交有序的 `items`。每项填写 `identifier`、准备和提交该作业的执行会话 `session`、`node` 或有序 `candidates`、`peak_mib` 和 `isolation`。计时项填 `timed:true`，可使用 `shared`。有同机配对要求时填 `timing_token`，该 token 必须出现在比较的 `requires` 中，且已在 `prepare` 绑定的节点发布。 |
 | `drop` | 指定 `--batch` 和 `identifier`，撤销尚未领取的条目并释放其额度。已领 lease 可以按原流程办理移交和恢复。 |
 | `status` | 可用 `--batch` 筛选。`pending` 带逐节点阻塞原因，`active` 带阶段和异常，`analysis_pending` 列出尚未独立结算的 `finished` 和 `failed`。 |
 | `run` | 对整个工作区运行，可加 `seconds` 指定本次运行时长。同一工作区只能运行一个控制器。使用 `Ctrl+C` 停止本地监听，远端训练继续。再次运行会从 SQLite 续接。 |
@@ -78,7 +79,7 @@ CLI 通过 `--input <JSON 文件>` 或 `--input -` 接收对象。也可设置 `
 '{"action":"run"}' | python -B $cli --workspace $workspace controller --input -
 ```
 
-另开终端查询 `controller {action:"status"}`。暂不可运行的比较保留入队位置，后续就绪项可以补位。计时作业的实际队列须为 `exclusive`。固定同卡并发负载的测量按族协议另行管理。`seconds` 或 `Ctrl+C` 触发后，控制器结束正在进行的有界远端请求再退出。
+另开终端查询 `controller {action:"status"}`。暂不可运行的比较保留入队位置，后续就绪项可以补位。作业的 `isolation` 与实际队列模式一致。计时负载按族协议管理。要求空卡的共享队列计时可先排空目标节点、临时限制该节点为单 run，再让控制器领取固定在该节点的计时项。`seconds` 或 `Ctrl+C` 触发后，控制器结束正在进行的有界远端请求再退出。
 
 状态中的 `finished` 是计算终态。主调度按批次、族和 lease 派发独立分析，分析者继续用 `assign → context → settle`。依赖仍由 `publish-input` 发布。计算退出会立即腾出 GPU 给无依赖作业。断线沿同一 lease 对账。`start_rejected` 表示 runner 已拒绝启动且确认尚未启动，可按 `active.executor` 和 `execution_version` 由调度办理写入权移交，再决定重试或取消。
 

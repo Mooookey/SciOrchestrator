@@ -198,6 +198,9 @@ class Scheduling(unittest.TestCase):
         self.schedule.settle('consumer', lease, 'second-review', analyst['version'], 'valid', 'report.md')
         with self.assertRaisesRegex(ScheduleError, 'references'):
             self.schedule.archive_state('alpha', parent['lease'], reclaim=True)
+        with self.assertRaisesRegex(ScheduleError, 'lack settlement or coverage: build'):
+            self.schedule.close('consumer')
+        self.schedule.coverage('consumer', 'build', 'second-review', 'inapplicable', 'setup-limit.md')
         self.schedule.close('consumer')
         self.schedule.archive_state('alpha', parent['lease'], reclaim=True)
 

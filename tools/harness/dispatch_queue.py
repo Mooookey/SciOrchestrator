@@ -100,7 +100,7 @@ def register_derived(scheduler, batch, identifier, family, prior_lease, authoriz
         return entry
 
 
-def approval_for(db, batch, identifier, job, isolation, timing_token, candidates):
+def approval_for(db, batch, identifier, job, timing_token, candidates):
     catalog = require_catalog(db, batch)
     sources = catalog_inputs(db, batch)
     entry = next((e for e in catalog_entries(db, batch, catalog, sources) if e['id'] == identifier), None)
@@ -109,9 +109,9 @@ def approval_for(db, batch, identifier, job, isolation, timing_token, candidates
     pinned = fixed_node(db, batch, identifier)
     if bind_inputs(job, entry, sources, pinned) != job:
         raise ScheduleError('Prepared recipe no longer matches published evidence')
-    if timing_token is not None and (isolation != 'exclusive' or timing_token not in entry['requires'] or
+    if timing_token is not None and (timing_token not in entry['requires'] or
             not pinned or not any(s['token'] == timing_token and s.get('node') == pinned for s in sources)):
-        raise ScheduleError('Timed pairing requires exclusive isolation and published evidence on the prepared node')
+        raise ScheduleError('Timed pairing requires published evidence on the prepared node')
     plan = batch_plan(db, batch)
     compatible = []
     for host in candidates:
@@ -153,13 +153,15 @@ def enqueue(scheduler, batch, items):
             peak = integer(item['peak_mib'], 'peak_mib')
             isolation = item['isolation']
             timing_token = item.get('timing_token')
-            if isolation not in ('shared', 'exclusive') or (item.get('timed') and isolation != 'exclusive'):
-                raise ScheduleError('Declare shared or exclusive isolation. Timed runs require exclusive isolation')
+            if isolation not in ('shared', 'exclusive'):
+                raise ScheduleError('Declare shared or exclusive isolation')
             session = name(item['session'])
+            if db.execute('SELECT 1 FROM session_family WHERE session=?', (session,)).fetchone():
+                raise ScheduleError('Use a separate execution session')
             for host in candidates:
                 one(db, 'SELECT 1 FROM node WHERE id=?', (host,), 'candidate node')
             job = one(db, 'SELECT recipe FROM ledger.comparison WHERE id=?', (identifier,), 'prepared comparison')[0]
-            family, review = approval_for(db, batch, identifier, json.loads(job), isolation, timing_token, candidates)
+            family, review = approval_for(db, batch, identifier, json.loads(job), timing_token, candidates)
             request = {'family': family, 'candidates': candidates, 'peak_mib': peak, 'isolation': isolation,
                        'timed': bool(item.get('timed') or timing_token), 'timing_token': timing_token,
                        'digest': hashlib.sha256(job.encode()).hexdigest(), 'review': review, 'submitted_by': session}
@@ -200,8 +202,7 @@ def admit_dispatch(db, batch, row, dispatch_id, queue, job, observations, peak):
     if spec['digest'] != hashlib.sha256(encode(job).encode()).hexdigest() or spec['owner'] != owner(
             db, row['comparison']):
         raise ScheduleError('Prepared recipe or execution assignment changed. Review and requeue the item')
-    family, review = approval_for(db, batch, row['comparison'], job, spec['isolation'], spec['timing_token'],
-                                  spec['candidates'])
+    family, review = approval_for(db, batch, row['comparison'], job, spec['timing_token'], spec['candidates'])
     if (family, review) != (spec['family'], spec['review']):
         raise ScheduleError('Approval or family changed')
     return spec

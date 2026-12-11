@@ -257,7 +257,7 @@ def dispatch(scheduler, batch, operation, payload):
 
 
 COMMANDS = ('init', 'node', 'queue', 'probe', 'power', 'open', 'catalog-state', 'publish-input', 'controller',
-            'prepare', 'assign', 'context', 'reserve',
+            'prepare', 'assign', 'context', 'reserve', 'coverage',
             'claim', 'start', 'watch', 'reconcile', 'cancel', 'settle', 'submit-archive', 'archive-wait',
             'release', 'close', 'status', 'export', 'import', 'legacy')
 
