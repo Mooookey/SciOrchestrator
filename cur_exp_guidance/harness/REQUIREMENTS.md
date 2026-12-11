@@ -1,5 +1,15 @@
 # HER-GF 批次开工清单
 
+## 通用 Harness 新批次
+
+2026-12-11（北京时间）。新版使用 `tools/harness/orchestrator.py --workspace <工作区>` 和云端 `tools/harness/job_runner.py`。冻结执行包、科学原案和矩阵摘要，用原阅读索引生成器逐族校验阅读单。`open` 的可选比较清单记录授权项和输入依赖。登记候选在 `status` 可见，具备经审查的源码和已发布证据后用 `prepare` 冻结可执行作业。旧批次通过导入的历史账本续办。 [通用 Harness 命令](../../tools/harness/README.md)
+
+- 先用 `node` 登记 GPU 节点、Python、runner 和实际显存预算，用 `queue` 建立共享队列。双 PRO6000 的项目队列绑定 node3、node4，单台从 `max_runs=8`、`vram_mib=95000` 开始。实测为并发 OOM 时逐次在受影响节点缩到 7、6、5、4。正在运行的租约沿原配置继续。科学计时同时记录同机并发负载和窗口。
+- 有 `artifacts` 的作业领取前同时配置节点 `outbox`、`transfer_state`、`transfer_instance`、本机 `transfer_config`。两来源走独立 `drive` 队列，由一个实际 Windows 用户会话的 worker 协调。逐来源验证受限密钥的 `capabilities`，逐批核对两来源看到的夸克目录身份。本聊天的 Notify 用实际进度消息检查投递。 [归档与恢复](services/回传与归档.md)
+- 首个正式作业领取后暂停共享队列，保持原租约的启动、事件接续、独立分析和归档能力。训练在原运行环境生成原生 Resume。独立有效结算和 `archive-wait` 整包读回后记录目录、包名、字节数、SHA-256 和回执；共享父件使用 `retain_source` 并发布带来源租约的输入引用。
+
+## 旧版批次开工清单
+
 修订时间　2026-12-09 15:04（北京时间）
 
 可选飞书通知。在 Windows 上从本批调度对话运行 `./tools/codex-notify/start.ps1`，配置和关闭见[飞书通知说明](../../tools/codex-notify/README.md)。
