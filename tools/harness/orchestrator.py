@@ -78,14 +78,14 @@ def probe(scheduler, candidates=None):
     return observations
 
 
-def remote(scheduler, batch, action, lease, seconds=30, session=None, version=None):
+def remote(scheduler, batch, action, lease, seconds=30, session=None, version=None, *, with_status=False):
     row = scheduler.attempt(batch, lease)
     spec = row['request']
     if action in ('start', 'cancel'):
         scheduler.authorize_execution(batch, lease, session, version, record_start=action == 'start')
     if action in ('start', 'cancel') and row['phase'] not in ACTIVE:
         if action == 'start' or row['phase'] == 'cancelled':
-            return row
+            return (row, row['phase']) if with_status else row
         raise ScheduleError('Only a live, never-started lease can be cancelled')
     request = {'lease': lease, 'after': row['seq']}
     if action == 'start':
@@ -99,9 +99,10 @@ def remote(scheduler, batch, action, lease, seconds=30, session=None, version=No
         result = rpc(row['node'], spec['node_config'], 'wait' if action == 'watch' else action, request,
                      max(45, seconds + 15))
     except RemoteError:
-        scheduler.observe(batch, lease, {'status': 'unknown'})
+        scheduler.observe(batch, lease, {'status': 'unknown'}, after=row['seq'])
         raise
-    return scheduler.observe(batch, lease, result)
+    updated = scheduler.observe(batch, lease, result, after=row['seq'])
+    return (updated, result['status']) if with_status else updated
 
 
 def archive_run(scheduler, batch, action, lease, seconds=0):
@@ -215,6 +216,9 @@ def dispatch(scheduler, batch, operation, payload):
     if operation in ('export', 'import', 'legacy'):
         from snapshot import dispatch_snapshot
         return dispatch_snapshot(scheduler, batch, operation, payload)
+    if operation == 'controller':
+        from controller import dispatch_controller
+        return dispatch_controller(scheduler, batch, payload)
     if operation in ('node', 'queue'):
         if operation == 'node' and payload.get('action') == 'retire':
             from snapshot import legacy_storage
@@ -233,6 +237,8 @@ def dispatch(scheduler, batch, operation, payload):
         raise ScheduleError('Specify --batch for this operation')
     if operation == 'claim':
         args = dict(payload)
+        if 'dispatch_id' in args:
+            raise ScheduleError('Use controller run for queued comparisons')
         node = args.pop('node', None)
         candidates = args.pop('candidates', None)
         if bool(node) == bool(candidates):
@@ -250,7 +256,7 @@ def dispatch(scheduler, batch, operation, payload):
     return getattr(scheduler, operation.replace('-', '_'))(batch, **payload)
 
 
-COMMANDS = ('init', 'node', 'queue', 'probe', 'power', 'open', 'catalog-state', 'publish-input',
+COMMANDS = ('init', 'node', 'queue', 'probe', 'power', 'open', 'catalog-state', 'publish-input', 'controller',
             'prepare', 'assign', 'context', 'reserve',
             'claim', 'start', 'watch', 'reconcile', 'cancel', 'settle', 'submit-archive', 'archive-wait',
             'release', 'close', 'status', 'export', 'import', 'legacy')

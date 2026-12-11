@@ -59,6 +59,29 @@ CLI 通过 `--input <JSON 文件>` 或 `--input -` 接收对象。也可设置 `
 4. `assign {role:"analysis",session,lease}` 登记独立分析， `settle {lease,session,version,verdict,evidence}` 记录结论。 `context {session}` 恢复该会话登记范围。 `status --batch <ID>` 查看比较、attempt 和资源占用。
 5. 对已完结并有入包文件的 run 调用 `submit-archive {lease}`，用 `archive-wait {lease,seconds?}` 接收按速率更新的进度与核验回执。独立结算、回执和引用均满足后调用 `release {lease}`。需要继续使用源件时在 `job` 中填 `retain_source:true`，取得核验回执即可完成该次归档。 `close` 根据本批账本结束批次；共享节点可继续运行其他批次。
 
+## 批量派发与集中监听
+
+`controller` 可按需在前台运行。主调度决定比较、顺序、候选节点、预计峰值显存和隔离模式。程序领单、启动并沿各 lease 的事件游标对账。现有手动领取的通用 lease 也会接收事件，其启动权仍由原执行人持有。
+
+| `action` | 输入与行为 |
+|---|---|
+| `approve` | 指定 `--batch`，填写 `family`、完整 `commit`、`reviewer` 和审查证据引用 `evidence`。基线也登记批准依据。 |
+| `register-derived` | 指定 `--batch`，填写 `identifier`、`family`、同族已独立结算的 `prior_lease`、授权引用 `authorization` 和证据 token 列表 `requires`。原定比较优先保留额度。之后照常 `prepare`，再显式入队。 |
+| `enqueue` | 指定 `--batch`，提交有序的 `items`。每项填写 `identifier`、准备和提交该作业的执行会话 `session`、`node` 或有序 `candidates`、`peak_mib` 和 `isolation`。需要测量计时时填 `timed:true` 并使用 `exclusive`。有同机配对要求时填 `timing_token`，该 token 必须出现在比较的 `requires` 中，且已在 `prepare` 绑定的节点发布。 |
+| `drop` | 指定 `--batch` 和 `identifier`，撤销尚未领取的条目并释放其额度。已领 lease 可以按原流程办理移交和恢复。 |
+| `status` | 可用 `--batch` 筛选。`pending` 带逐节点阻塞原因，`active` 带阶段和异常，`analysis_pending` 列出尚未独立结算的 `finished` 和 `failed`。 |
+| `run` | 对整个工作区运行，可加 `seconds` 指定本次运行时长。同一工作区只能运行一个控制器。使用 `Ctrl+C` 停止本地监听，远端训练继续。再次运行会从 SQLite 续接。 |
+
+```powershell
+'{"action":"enqueue","items":[{"identifier":"A1","session":"family-execute-id","candidates":["gpu-a","gpu-b"],"peak_mib":6000,"isolation":"shared"}]}' |
+  python -B $cli --workspace $workspace --batch batch-id controller --input -
+'{"action":"run"}' | python -B $cli --workspace $workspace controller --input -
+```
+
+另开终端查询 `controller {action:"status"}`。暂不可运行的比较保留入队位置，后续就绪项可以补位。计时作业的实际队列须为 `exclusive`。固定同卡并发负载的测量按族协议另行管理。`seconds` 或 `Ctrl+C` 触发后，控制器结束正在进行的有界远端请求再退出。
+
+状态中的 `finished` 是计算终态。主调度按批次、族和 lease 派发独立分析，分析者继续用 `assign → context → settle`。依赖仍由 `publish-input` 发布。计算退出会立即腾出 GPU 给无依赖作业。断线沿同一 lease 对账。`start_rejected` 表示 runner 已拒绝启动且确认尚未启动，可按 `active.executor` 和 `execution_version` 由调度办理写入权移交，再决定重试或取消。
+
 ## 旧批次续办
 
 - 用 `export {path,legacy_root,cloud:true,cutover:true}` 创建完整旧账本快照。最终导出前暂停旧版领取，等待已启动计算自然结束，暂缓旧账本和 Transfer 写入。远端产物保存在原处，快照保留路径、来源队列、包 ID、摘要和回执。 `allow_offline:true` 可保存可取得的内容，快照会逐来源登记不可达项。

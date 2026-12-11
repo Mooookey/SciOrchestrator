@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS artifact_ref(lease TEXT, batch TEXT NOT NULL REFERENC
     PRIMARY KEY(lease,batch,comparison));
 CREATE TABLE IF NOT EXISTS reclaiming(lease TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS session_batch(session TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES batch);
+CREATE TABLE IF NOT EXISTS session_family(session TEXT PRIMARY KEY REFERENCES session_batch, family TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dispatch_approval(batch TEXT REFERENCES batch, family TEXT, commit_sha TEXT,
+    reviewer TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(batch,family,commit_sha));
+CREATE TABLE IF NOT EXISTS catalog_derived(batch TEXT REFERENCES batch, comparison TEXT, entry TEXT NOT NULL,
+    PRIMARY KEY(batch,comparison));
+CREATE TABLE IF NOT EXISTS dispatch_job(id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT NOT NULL REFERENCES batch,
+    comparison TEXT NOT NULL, spec TEXT NOT NULL, lease TEXT UNIQUE, blocked TEXT, UNIQUE(batch,comparison));
+CREATE TABLE IF NOT EXISTS lease_progress(lease TEXT PRIMARY KEY, event TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS lease_attention(lease TEXT PRIMARY KEY, kind TEXT NOT NULL, reason TEXT NOT NULL);
 """
 
 LEDGER = """
@@ -157,7 +166,9 @@ def catalog_entries(db, batch, catalog, sources):
     locations = {}
     for source in sources:
         locations.setdefault(source['token'], set()).add(source.get('node'))
-    for entry in catalog['entries']:
+    derived = [json.loads(row[0]) for row in db.execute(
+        'SELECT entry FROM catalog_derived WHERE batch=? ORDER BY comparison', (batch,))]
+    for entry in (*catalog['entries'], *derived):
         state = states.get(entry['id'], entry['state'])
         missing = [token for token in entry['requires'] if token not in locations]
         scoped = [locations[token] for token in entry['requires'] if token in locations and None not in locations[token]]
@@ -509,6 +520,8 @@ class Scheduler:
         if role not in ('execute', 'analysis'):
             raise ScheduleError('Use execute or analysis assignment')
         name(session)
+        if session.startswith('dispatch-controller-'):
+            raise ScheduleError('This execution identity is reserved for the controller')
         subject = name(comparison if role == 'execute' else lease)
         with self.transaction(batch) as db:
             self.batch_open(db, batch)
@@ -519,11 +532,15 @@ class Scheduler:
             if role == 'execute':
                 one(db, 'SELECT 1 FROM ledger.comparison WHERE id=?', (subject,), 'comparison')
             else:
-                attempt = one(db, 'SELECT phase,request FROM ledger.attempt WHERE lease=?', (subject,), 'lease')
+                attempt = one(db, 'SELECT phase,request,comparison FROM ledger.attempt WHERE lease=?',
+                              (subject,), 'lease')
                 if attempt['phase'] not in TERMINAL:
                     raise ScheduleError('Analysis requires a terminal attempt')
                 if session in json.loads(attempt['request'])['executors']:
                     raise ScheduleError('Use an independent analysis session')
+                from dispatch_queue import family_of, bind_analysis
+                if family := family_of(db, batch, attempt['comparison']):
+                    bind_analysis(db, session, family)
             old = db.execute('SELECT * FROM ledger.assignment WHERE role=? AND subject=?', (role, subject)).fetchone()
             active = db.execute('SELECT * FROM ledger.session_focus WHERE session=?', (session,)).fetchone()
             if active and (active['role'], active['subject']) != (role, subject):
@@ -566,7 +583,11 @@ class Scheduler:
             query = ('SELECT * FROM ledger.attempt WHERE comparison=? ORDER BY number DESC LIMIT 1'
                      if item['role'] == 'execute' else 'SELECT * FROM ledger.attempt WHERE lease=?')
             attempt = db.execute(query, (item['subject'],)).fetchone()
-            return {**item, 'batch': batch, 'attempt': self.attempt_view(attempt) if attempt else None}
+            comparison = item['subject'] if item['role'] == 'execute' else attempt['comparison']
+            from dispatch_queue import family_of
+            family = family_of(db, batch, comparison)
+            return {**item, 'batch': batch, 'family': family, 'comparison': comparison,
+                    'attempt': self.attempt_view(attempt) if attempt else None}
 
     @staticmethod
     def route_queue(db, batch, identifier):
@@ -595,15 +616,26 @@ class Scheduler:
             db.execute('INSERT OR IGNORE INTO reservation VALUES (?,?,?,?)', (node, batch, identifier, queue['id']))
             return {'node': node, 'batch': batch, 'comparison': identifier, 'queue': queue['id']}
 
-    def claim(self, batch, identifier, session, version, peak_mib, observations, retry=None):
+    def claim(self, batch, identifier, session, version, peak_mib, observations, retry=None, *, dispatch_id=None):
         integer(peak_mib, 'peak_mib')
         errors = {}
         with self.transaction(batch) as db:
             self.batch_open(db, batch)
-            self.require_assignment(db, 'execute', identifier, session, version)
+            from dispatch_queue import admit_dispatch, check_capacity, record_dispatch
+            queued = db.execute('SELECT * FROM dispatch_job WHERE batch=? AND comparison=?',
+                                (batch, identifier)).fetchone()
+            if dispatch_id is None:
+                if queued and queued['lease'] is None:
+                    raise ScheduleError('Comparison is queued for the controller. Drop it before a manual claim')
+                self.require_assignment(db, 'execute', identifier, session, version)
             queue = self.route_queue(db, batch, identifier)
             job = json.loads(one(db, 'SELECT recipe FROM ledger.comparison WHERE id=?',
                                  (identifier,), 'comparison')[0])
+            plan = batch_plan(db, batch)
+            if dispatch_id is not None:
+                spec = admit_dispatch(db, batch, queued, dispatch_id, queue, job, observations, peak_mib)
+            if 'catalog' in plan:
+                check_capacity(db, batch, plan['catalog'], identifier)
             if any('lease' in item and db.execute('SELECT 1 FROM reclaiming WHERE lease=?',
                                                   (item['lease'],)).fetchone() for item in job.get('inputs', [])):
                 raise ScheduleError('Input lease is being reclaimed or has been released')
@@ -616,7 +648,6 @@ class Scheduler:
                 original = json.loads(old['request'])
                 if queue['mode'] != original['mode']:
                     raise ScheduleError('Retry needs the original isolation mode')
-            plan = batch_plan(db, batch)
             pinned = fixed_node(db, batch, identifier)
             for facts in observations:
                 host = facts['node']
@@ -629,12 +660,16 @@ class Scheduler:
                 node_info = one(db, 'SELECT config FROM node WHERE id=?', (host,), 'node')
                 config = json.loads(node_info['config'])
                 lease = retry or uuid4().hex
+                if dispatch_id is not None:
+                    session = record_dispatch(db, queued, lease)
                 number = old['number'] if old else db.execute(
                     'SELECT coalesce(max(number),0)+1 FROM ledger.attempt WHERE comparison=?', (identifier,)).fetchone()[0]
                 request = {'lease': lease, 'batch': batch, 'comparison': identifier, 'node': host,
                            'mode': queue['mode'], 'gpu_uuid': facts['gpu_uuid'], 'peak_mib': peak_mib,
                            'job': job, 'node_config': config, 'executors': [session], 'queue': queue['id'],
                            'retry_seq': old['seq'] if old else None}
+                if dispatch_id is not None:
+                    request['executors'].extend(value for value in spec['participants'] if value != session)
                 if old:
                     request['node_config'] = original['node_config']
                     request['queue'] = original['queue']
@@ -724,7 +759,7 @@ class Scheduler:
                     request['executors'].append(session)
                     db.execute('UPDATE ledger.attempt SET request=? WHERE lease=?', (encode(request), lease))
 
-    def observe(self, batch, lease, remote):
+    def observe(self, batch, lease, remote, after=None):
         with self.transaction(batch) as db:
             row = one(db, 'SELECT * FROM ledger.attempt WHERE lease=?', (lease,), 'lease')
             phase, seq, result = row['phase'], row['seq'], row['result']
@@ -740,12 +775,20 @@ class Scheduler:
                     phase = 'running'
                 elif event['kind'] in TERMINAL:
                     phase, result = event['kind'], encode(event)
-            if phase in ACTIVE and remote['status'] == 'unknown':
-                phase = 'unknown'
-            db.execute('UPDATE ledger.attempt SET phase=?,seq=?,result=? WHERE lease=?',
-                       (phase, seq, result, lease))
+                if event['kind'] in ('started', 'stage'):
+                    db.execute('INSERT OR REPLACE INTO lease_progress VALUES (?,?)', (lease, encode(event)))
+            if phase in ACTIVE and (after is None or after >= row['seq'] or seq > row['seq']):
+                if remote['status'] == 'unknown':
+                    phase = 'unknown'
+                elif remote['status'] == 'running':
+                    phase = 'running'
+                    db.execute('INSERT OR IGNORE INTO lease_progress VALUES (?,?)',
+                               (lease, encode({'lease': lease, 'seq': seq, 'kind': 'running'})))
+            if (phase, seq, result) != (row['phase'], row['seq'], row['result']):
+                db.execute('UPDATE ledger.attempt SET phase=?,seq=?,result=? WHERE lease=?', (phase, seq, result, lease))
             if phase in TERMINAL and row['phase'] in ACTIVE:
                 db.execute('DELETE FROM occupancy WHERE lease=?', (lease,))
+                db.execute('DELETE FROM lease_attention WHERE lease=?', (lease,))
                 if phase != 'finished':
                     db.execute('DELETE FROM pending_storage WHERE lease=?', (lease,))
             return self.attempt_view(one(db, 'SELECT * FROM ledger.attempt WHERE lease=?', (lease,), 'lease'))
@@ -822,10 +865,11 @@ class Scheduler:
 
     def close(self, batch):
         with self.transaction(batch) as db:
-            if db.execute('SELECT 1 FROM ledger.attempt WHERE verdict IS NULL').fetchone() or any(
-                    db.execute(f'SELECT 1 FROM {table} WHERE batch=?', (batch,)).fetchone()
-                    for table in ('occupancy', 'reservation', 'pending_storage')):
-                raise ScheduleError('Batch still has runs, reservations or unprocessed archives')
+            if (db.execute('SELECT 1 FROM dispatch_job WHERE batch=? AND lease IS NULL', (batch,)).fetchone()
+                    or db.execute('SELECT 1 FROM ledger.attempt WHERE verdict IS NULL').fetchone()
+                    or any(db.execute(f'SELECT 1 FROM {table} WHERE batch=?', (batch,)).fetchone()
+                           for table in ('occupancy', 'reservation', 'pending_storage'))):
+                raise ScheduleError('Batch still has queued jobs, runs, reservations or unprocessed archives')
             db.execute('DELETE FROM artifact_ref WHERE batch=?', (batch,))
             db.execute('DELETE FROM routing WHERE batch=?', (batch,))
             db.execute('UPDATE batch SET closed=1,queue=NULL WHERE id=?', (batch,))
