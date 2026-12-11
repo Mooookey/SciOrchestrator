@@ -44,7 +44,7 @@ def parser():
     submission_args(commands.add_parser("submit", help="submit cloud files from Windows"))
     for name, help_text in (("worker", "run the transfer coordinator"),
                             ("install-worker", "register the current user's logon task")):
-        commands.add_parser(name, help=help_text).add_argument("--peer-config", type=Path)
+        commands.add_parser(name, help=help_text).add_argument("--peer-config", type=Path, action="append", default=[])
     commands.add_parser("deploy-cloud", help="install the cloud queue modules using the configured SSH alias")
     status = commands.add_parser("status")
     status.add_argument("id", nargs="?", type=job_id)
@@ -214,10 +214,10 @@ def doctor(config, state, ui, panel=False):
     print_json(checks)
 
 
-def install_worker(path, peer=None):
+def install_worker(path, peers=()):
     script = Path(__file__).resolve()
     argv = ["-B", str(script), "--config", str(path), "worker"]
-    if peer:
+    for peer in peers:
         argv.extend(["--peer-config", str(peer)])
     arguments = subprocess.list2cmdline(argv)
     pythonw = Path(sys.executable).with_name("pythonw.exe")
@@ -286,6 +286,19 @@ def coordinator_peer(path, config, peer):
     return peer, other
 
 
+def coordinator_sources(path, config, peers):
+    if len(peers) > 9:
+        raise TransferError("TOO_MANY_SOURCES", "Use at most ten transfer sources.")
+    sources = [(path, config)]
+    for peer in peers:
+        source, other = coordinator_peer(path, config, peer)
+        if any(source.parent == existing.parent or other["instance"] == settings["instance"] or
+               other["ssh_host"] == settings["ssh_host"] for existing, settings in sources):
+            raise TransferError("DUPLICATE_INSTANCE", "Use independent instance and runtime configurations.")
+        sources.append((source, other))
+    return sources
+
+
 def windows_dispatch(args, path):
     from worker import Worker, run_cloud, run_coordinator
     from windows import Desktop
@@ -324,16 +337,13 @@ def windows_dispatch(args, path):
         (state / "worker.wake").touch()
     elif args.command == "worker":
         with contextlib.ExitStack() as stack:
-            stack.enter_context(worker_lock(state))
-            if args.peer_config:
-                peer, settings = coordinator_peer(path, config, args.peer_config)
-                peer_state = peer.parent / "runtime"
-                peer_state.mkdir(parents=True, exist_ok=True)
-                stack.enter_context(worker_lock(peer_state))
-                asyncio.run(run_coordinator([(config, state, queue),
-                                             (settings, peer_state, Queue(peer_state / "queue.sqlite3"))]))
-            else:
-                asyncio.run(Worker(config, state, queue).run())
+            instances = []
+            for source, settings in coordinator_sources(path, config, args.peer_config):
+                runtime = source.parent / "runtime"
+                runtime.mkdir(parents=True, exist_ok=True)
+                stack.enter_context(worker_lock(runtime))
+                instances.append((settings, runtime, Queue(runtime / "queue.sqlite3")))
+            asyncio.run(run_coordinator(instances))
     elif args.command == "auth":
         drive = config.get("archive_mode") == "drive"
         if drive and args.target == "client":
@@ -367,8 +377,8 @@ def windows_dispatch(args, path):
     elif args.command == "doctor":
         doctor(config, state, args.ui, args.panel)
     elif args.command == "install-worker":
-        peer = coordinator_peer(path, config, args.peer_config)[0] if args.peer_config else None
-        install_worker(path, peer)
+        sources = coordinator_sources(path, config, args.peer_config)
+        install_worker(path, [source for source, _ in sources[1:]])
     elif args.command == "deploy-cloud":
         deploy_cloud(config)
 

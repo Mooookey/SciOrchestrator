@@ -262,7 +262,8 @@ class BatchV2(unittest.TestCase):
     def test_generated_index_and_context_share_role_material(self):
         preview = dispatch(self.batch, 'render-index', self.binding)['markdown']
         self.assertFalse((self.batch.directory / 'INDEX.md').exists())
-        with patch('harness.preflight', return_value={'ready': True}):
+        with patch('harness.preflight', return_value={'ready': True, 'hosts': {
+                node['id']: {'host': node['id']} for node in self.binding['nodes']}}):
             result = dispatch(self.batch, 'open', self.binding)
         index = Path(result['reading_index'])
         self.assertEqual(index.read_text(encoding='utf-8'), preview)

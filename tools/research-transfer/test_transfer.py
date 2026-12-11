@@ -17,7 +17,36 @@ from cloud import acknowledge, source_present, submit
 from ssh_entry import permitted
 from transfer_core import Queue, TransferError, checked_job, components, fingerprint, make_job
 from windows import Desktop, finalize, staging_ready
-from worker import Worker, ssh_command
+from worker import TransferSlots, Worker, ssh_command
+
+
+class SharedTransferSlots(unittest.IsolatedAsyncioTestCase):
+    async def test_progress_expands_slots_and_readback_goes_first(self):
+        slots = TransferSlots()
+        entered = asyncio.Queue()
+        release = asyncio.Event()
+
+        async def wait_for_slot(source, readback):
+            async with slots.acquire(source, readback):
+                entered.put_nowait(source)
+                await release.wait()
+
+        async with asyncio.TaskGroup() as tasks:
+            async with slots.acquire('first', False):
+                tasks.create_task(wait_for_slot('second', False))
+                tasks.create_task(wait_for_slot('third', True))
+                tasks.create_task(wait_for_slot('first', True))
+                await asyncio.sleep(0)
+                self.assertTrue(entered.empty())
+                slots.progress('first', 1024, 1024)
+                self.assertEqual(await asyncio.wait_for(entered.get(), 1), 'third')
+                slots.progress('first', 1024, 0)
+                self.assertTrue(entered.empty())
+                release.set()
+                await asyncio.sleep(0)
+                self.assertTrue(entered.empty())
+            self.assertEqual(await asyncio.wait_for(entered.get(), 1), 'first')
+            self.assertEqual(await asyncio.wait_for(entered.get(), 1), 'second')
 
 
 class Paths(unittest.TestCase):

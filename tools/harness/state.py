@@ -217,9 +217,22 @@ class Batch:
         row = db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def binding(self):
+    def frozen_binding(self):
         with self.db(True) as db:
             return self.meta(db, 'binding')
+
+    def is_closed(self):
+        with self.db(True) as db:
+            return self.meta(db, 'closed')
+
+    def binding(self, frozen=None):
+        frozen = self.frozen_binding() if frozen is None else frozen
+        if 'plan_ref' in frozen:
+            from pool import Pool
+            nodes = Pool(self.directory.parent).binding_nodes(self.directory.name)
+            if nodes is not None:
+                return {**frozen, 'nodes': nodes}
+        return frozen
 
     def reading_matrix(self):
         with self.db(True) as db:
@@ -491,7 +504,8 @@ class Batch:
                         raise StateError('Commit has no approved independent review or verified one-time revision')
             self.ensure_comparison_nodes(db, current_binding)
             if node is None:
-                enabled = [entry['id'] for entry in current_binding['nodes'] if entry['enabled']]
+                enabled = [entry['id'] for entry in self.binding(current_binding)['nodes'] if entry['enabled']
+                           and entry.get('pool_state', 'active') == 'active']
                 if len(enabled) != 1:
                     raise StateError('Select a node to prepare this comparison')
                 node = enabled[0]
@@ -571,9 +585,8 @@ class Batch:
             """SELECT id FROM item i WHERE exp=? AND outcome IS NULL AND NOT EXISTS
                (SELECT 1 FROM comparison c WHERE c.exp=i.exp AND c.item=i.id AND c.reserved=1)""", (exp,))}
 
-    @staticmethod
-    def node(db, identifier):
-        binding = Batch.meta(db, 'binding')
+    def node(self, db, identifier):
+        binding = self.binding(self.meta(db, 'binding'))
         for node in binding['nodes']:
             if node['id'] == identifier and node['enabled']:
                 return node
@@ -590,9 +603,8 @@ class Batch:
             return 'Deployment'
         return None
 
-    @staticmethod
-    def run_root(db, attempt):
-        node = Batch.node(db, attempt['node'])
+    def run_root(self, db, attempt):
+        node = self.node(db, attempt['node'])
         relative = json.loads(attempt['request'])['relative']
         return PurePosixPath(node['root'], 'runs', relative)
 
@@ -669,6 +681,9 @@ class Batch:
             family = self.family(db, cmp['exp'])
             self.current(family, session, version, 'execute')
             configured = self.node(db, node)
+            if configured.get('pool_state', 'active') != 'active' and not (
+                    configured['pool_state'] == 'draining' and retry_evaluation):
+                raise StateError('Node is draining or retired')
             self.ensure_comparison_nodes(db, self.meta(db, 'binding'))
             if db.execute('SELECT 1 FROM node_block WHERE id=?', (node,)).fetchone():
                 raise StateError('Node requires reconciliation')
@@ -826,6 +841,37 @@ class Batch:
             row = dict(self.attempt(db, lease))
             node = self.node(db, row['node'])
             return row, node
+
+    def prepared_on(self, identifier):
+        with self.db(True) as db:
+            self.comparison(db, identifier)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='comparison_node'").fetchone():
+                return {row[0] for row in db.execute(
+                    'SELECT node FROM comparison_node WHERE comparison=?', (identifier,))}
+            return {row[0] for row in db.execute('SELECT node FROM attempt WHERE comparison=?', (identifier,))}
+
+    def retirement_blockers(self, node):
+        with self.db(True) as db:
+            binding = self.meta(db, 'binding')
+            group = binding.get('group', {})
+            reasons = []
+            if group.get('reference_node') == node and db.execute(
+                    'SELECT 1 FROM item WHERE outcome IS NULL').fetchone():
+                reasons.append('Shared reference host still supports unresolved work')
+            if db.execute('SELECT 1 FROM node_block WHERE id=?', (node,)).fetchone():
+                reasons.append('Node requires reconciliation')
+            for row in self.archive_attempts(db):
+                if row['node'] != node:
+                    continue
+                if not row['verdict'] or row['phase'] in ACTIVE:
+                    reasons.append(f"{row['lease']}: unsettled or active")
+                elif row['phase'] == 'finished':
+                    phase, reason = self.reclaim_status(db, row)
+                    if phase != 'released':
+                        reasons.append(f"{row['lease']}: {reason or phase}")
+                elif reference := self.reclaim_reference(db, row):
+                    reasons.append(f"{row['lease']}: {reference}")
+            return reasons
 
     def transfers(self):
         with self.db(True) as db:
@@ -1040,7 +1086,7 @@ class Batch:
                 attempts.append(entry)
             return {'batch': self.directory.name, 'state': str(self.path), 'closed': self.meta(db, 'closed'),
                     **({'power': self.meta(db, 'power')} if 'plan_ref' in binding else {}),
-                    'nodes': binding['nodes'],
+                    'nodes': self.binding(binding)['nodes'],
                     'blocked': [dict(row) for row in db.execute('SELECT * FROM node_block')],
                     'families': families, 'attempts': attempts}
 
@@ -1177,9 +1223,9 @@ class Batch:
                         db.execute("SELECT 1 FROM attempt WHERE verdict IS NULL OR phase IN "
                                    "('leased','running','unknown')").fetchone() or
                         db.execute("SELECT 1 FROM node_block").fetchone()):
-                    raise StateError('Both hosts must finish and settle GPU work before the switch')
-            elif (target == 'off' and power['target'] == 'cpu' and len(power['nodes']) == 2 and
-                  set(power['nodes'].values()) == {'cpu'}):
+                    raise StateError('All hosts must finish and settle GPU work before the switch')
+            elif (target == 'off' and power['target'] == 'cpu' and power['nodes'] ==
+                  {node['id']: 'cpu' for node in self.meta(db, 'binding')['nodes']}):
                 self.check_close(db)
             else:
                 raise StateError('Power request does not follow the batch lifecycle')
@@ -1222,13 +1268,17 @@ class Batch:
             raise StateError(f'Pending items={pending}, attempts={unsettled}, archives={unarchived}, '
                              f'node blocks={blocks}, reclamations={releasing}')
 
-    def close(self):
+    def close(self, pool_power=None):
         with self.write() as db:
             binding = self.meta(db, 'binding')
             self.ensure_comparison_nodes(db, binding)
             self.check_close(db)
             if 'plan_ref' in binding:
                 power = self.meta(db, 'power')
-                if power['target'] != 'off' or power['nodes'] != {node['id']: 'off' for node in binding['nodes']}:
-                    raise StateError('Confirm both AutoDL instances are shut down before closing')
+                if pool_power is not None:
+                    if (self.directory.name not in pool_power['batches'] or pool_power['target'] != 'off'
+                            or pool_power['nodes'] != dict.fromkeys(pool_power['participants'], 'off')):
+                        raise StateError('Confirm all participants of this pool power cycle are shut down')
+                elif power['target'] != 'off' or power['nodes'] != {node['id']: 'off' for node in binding['nodes']}:
+                    raise StateError('Confirm all bound AutoDL instances are shut down before closing')
             db.execute("UPDATE meta SET value='true' WHERE key='closed'")

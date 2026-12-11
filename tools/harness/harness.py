@@ -1,7 +1,8 @@
-"""Control entry point for the HER-GF two-host experiment harness."""
+"""Control entry point for the HER-GF experiment harness."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import csv
 from datetime import datetime, timedelta, timezone
 import json
@@ -18,6 +19,7 @@ import archive
 from batch_inputs import inputs, plan_digest
 from dispatch_context import render_context
 from group import Group
+from pool import Pool
 from reading import render_index
 from remote import RemoteError, Route
 from state import Batch, CapacityChanged, StateError, encode, timestamp_id
@@ -32,7 +34,7 @@ BATCHES = RESEARCH / 'docs' / 'agent' / 'cloud' / 'project' / 'HER-GF' / 'experi
 
 def node_for(binding, identifier=None):
     nodes = [node for node in binding['nodes'] if node['enabled'] and (
-        identifier is None or node['id'] == identifier)]
+        identifier is None and node.get('pool_state', 'active') == 'active' or node['id'] == identifier)]
     if len(nodes) != 1:
         raise StateError('Select one configured online node')
     return nodes[0]
@@ -56,7 +58,7 @@ def probe_nodes(binding):
         except (OSError, KeyError, RuntimeError, ValueError) as error:
             return {'node': node['id'], 'ok': False, 'error': str(error)}
 
-    nodes = [node for node in binding['nodes'] if node['enabled']]
+    nodes = [node for node in binding['nodes'] if node['enabled'] and node.get('pool_state') != 'retired']
     if not nodes:
         return []
     with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
@@ -371,45 +373,62 @@ def write_reading_index(batch, binding, matrix):
     return target
 
 
+def verify_node(binding, node, config, retry=False):
+    settings, _ = archive.transfer_config(node)
+    if (settings.get('archive_mode') != 'drive' or settings['ssh_host'] != node['id'] or
+            settings['console_instance'] != node['console_instance'] or settings['drive_root'] != binding['quark_root']):
+        raise StateError('Netdisk worker differs from the host, console instance or destination binding')
+    with Route(node['route']) as route:
+        facts = route.call(node, 'preflight', {
+            **{key: binding[key] for key in ('baseline', 'scene_root', 'input')}, 'config': config})
+    if facts['node'] != node['id'] or facts['runner_sha256'] != node['runner_sha256']:
+        raise StateError('Host alias or runner digest differs from the binding')
+    if not facts['outbox_ready'] or facts['gpu_count'] != 1:
+        raise StateError('Prepare the outbox and boot with one GPU')
+    minimum = node['expected_bytes'] + 2 * node['package_bytes'] + node['reserve_bytes']
+    if facts['free_bytes'] < minimum:
+        raise StateError(f'Available {facts["free_bytes"]:,} bytes, required {minimum:,} bytes')
+    panel = archive.panel_request(node, binding['batch'], 'check', timeout=25, retry=retry)
+    if not panel:
+        raise StateError('Start the netdisk worker and wait for the batch folder check')
+    archive.transfer_modules()
+    from worker import run_cloud
+    if run_cloud(settings, 'capabilities') != {'instance': node['transfer_instance'], 'netdisk_readback': True}:
+        raise StateError('Deploy the new source transfer queue for this host')
+    return facts
+
+
 def preflight(batch, binding, retry=False):
     config, _, _, _, _ = inputs(batch.directory, binding, require_reading=not batch.path.is_file())
     failures = {}
     observed = {}
 
-    def verify(node):
-        settings, _ = archive.transfer_config(node)
-        if (settings.get('archive_mode') != 'drive' or settings['ssh_host'] != node['id'] or
-                settings['console_instance'] != node['console_instance'] or settings['drive_root'] != binding['quark_root']):
-            raise StateError('Netdisk worker differs from the host, console instance or destination binding')
-        with Route(node['route']) as route:
-            facts = route.call(node, 'preflight', {
-                **{key: binding[key] for key in ('baseline', 'scene_root', 'input')}, 'config': config})
-        if facts['node'] != node['id'] or facts['runner_sha256'] != node['runner_sha256']:
-            raise StateError('Host alias or runner digest differs from the binding')
-        if not facts['outbox_ready'] or facts['gpu_count'] != 1:
-            raise StateError('Prepare the outbox and boot with one GPU')
-        minimum = node['expected_bytes'] + 2 * node['package_bytes'] + node['reserve_bytes']
-        if facts['free_bytes'] < minimum:
-            raise StateError(f'Available {facts["free_bytes"]:,} bytes, required {minimum:,} bytes')
-        panel = archive.panel_request(node, binding['batch'], 'check', timeout=25, retry=retry)
-        if not panel:
-            raise StateError('Start the netdisk worker and wait for the batch folder check')
-        archive.transfer_modules()
-        from worker import run_cloud
-        if run_cloud(settings, 'capabilities') != {'instance': node['transfer_instance'], 'netdisk_readback': True}:
-            raise StateError('Deploy the new source transfer queue for this host')
-        return facts
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = {node['id']: pool.submit(verify, node) for node in binding['nodes']}
+    with ThreadPoolExecutor(max_workers=len(binding['nodes'])) as pool:
+        jobs = {node['id']: pool.submit(verify_node, binding, node, config, retry) for node in binding['nodes']}
         for host, result in jobs.items():
             try:
                 observed[host] = result.result()
             except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as error:
                 failures[host] = str(error)
     if len({entry['host'] for entry in observed.values()}) != len(observed):
-        failures['hosts'] = 'Both routes identify the same remote host'
+        failures['hosts'] = 'Multiple routes identify the same remote host'
     return {'ready': not failures, 'hosts': observed, 'failures': failures}
+
+
+def verify_admission(batch, node, retry=False):
+    binding = batch.frozen_binding()
+    return verify_node(binding, node, batch.frozen_config(binding), retry)
+
+
+def check_retirement_source(node):
+    settings, path = archive.transfer_config(node)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=15)) as db:
+        if db.execute("SELECT 1 FROM jobs WHERE stage<>'done'").fetchone():
+            raise StateError('Transfer source still has local work')
+    archive.transfer_modules()
+    from worker import run_cloud
+    if any(job['stage'] != 'received' for job in run_cloud(settings, 'status')):
+        raise StateError('Transfer source still has unacknowledged jobs')
 
 
 def batch_power(batch, target, retry=False, seconds=10):
@@ -452,11 +471,11 @@ def batch_power(batch, target, retry=False, seconds=10):
 
     if target == 'cpu':
         advance('drain-off', 'stopped')
-        if len(power['nodes']) == 2:
+        if set(power['nodes']) == {node['id'] for node in nodes}:
             advance('cpu', 'cpu')
     else:
         advance('final-off', 'off')
-    return {**power, 'complete': len(power['nodes']) == 2 and set(power['nodes'].values()) == {target},
+    return {**power, 'complete': power['nodes'] == {node['id']: target for node in nodes},
             'errors': errors}
 
 
@@ -519,31 +538,234 @@ def group_operation(batch, command, payload):
         return group.summary(db)
 
 
+def shared_claim(pool, batch, payload):
+    payload = dict(payload)
+    selected = payload.pop('node', None)
+    identifier = payload['identifier']
+    prepared = batch.prepared_on(identifier)
+    candidates = []
+    failures = {}
+    for node in batch.binding()['nodes']:
+        host = node['id']
+        if selected and host != selected:
+            continue
+        if host not in prepared:
+            failures[host] = 'Comparison is not prepared on this host'
+        elif node['pool_state'] != 'active' and not (node['pool_state'] == 'draining' and payload.get('retry_evaluation')):
+            failures[host] = 'Host is draining or retired'
+        else:
+            candidates.append(node)
+    if selected and not (selected in failures or candidates):
+        failures[selected] = 'Host is not admitted for this batch'
+    observations = probe_nodes({'nodes': candidates})
+    group = Group(batch)
+    with pool.locked() as db, group.locked() as shared:
+        if pool.power(db)['target']:
+            raise StateError('The pool has drained GPU work')
+        if pool.paused(db):
+            raise StateError('The resource pool is paused')
+        if Pool.member(db, batch.directory.name) is False:
+            raise StateError('Enroll this batch before claiming a GPU')
+        for facts in observations:
+            host = facts['node']
+            if not facts['ok'] or facts['gpu_count'] != 1 or not facts['gpu_idle']:
+                failures[host] = facts.get('error', 'The node needs one idle GPU')
+                continue
+            try:
+                node = next(entry for entry in candidates if entry['id'] == host)
+                pool.pin_host(db, node, facts['host'])
+                group.check_comparison(shared, identifier, host)
+                for retry in (False, True):
+                    capacity = batch.capacity_snapshot(host)
+                    inventory = pool.capacity(db, batch, host, facts)
+                    try:
+                        request = batch.claim(node=host, capacity=capacity, inventory=inventory, **payload)
+                        break
+                    except CapacityChanged:
+                        if retry:
+                            raise
+                return {key: request[key] for key in ('comparison', 'attempt', 'lease', 'node',
+                                                       'commit', 'relative')}
+            except StateError as error:
+                failures[host] = str(error)
+    raise StateError(encode({'comparison': identifier, 'failures': failures}))
+
+
+def begin_pool_power(pool, batch, target):
+    with pool.locked() as db:
+        power = pool.power(db)
+        if power['target'] == target:
+            return power, pool.power_nodes(db, power)
+        members = list(pool.open_batches(db))
+        if not any(m.directory == batch.directory for m in members):
+            raise StateError('Start pool power operations from an open member')
+        groups = {}
+        for member in members:
+            group = Group(member)
+            if group.spec:
+                groups[group.path] = group
+        for group in groups.values():
+            with group.locked(require_member=False) as shared:
+                if group.mode(shared) != 'running' or group.unresolved(shared):
+                    raise StateError('The shared group still has conditional work or is paused')
+        if target == 'cpu' and power['target'] is None:
+            batches = [m.directory.name for m in members]
+            participants = sorted({node['id'] for name in batches for node in pool.nodes(db, name)
+                                   if node['pool_state'] != 'retired'})
+            if not participants:
+                raise StateError('The power cycle needs at least one participating host')
+            for member in members:
+                with member.db(True) as state:
+                    if any(state.execute(query).fetchone() for query in (
+                            'SELECT 1 FROM item WHERE outcome IS NULL',
+                            "SELECT 1 FROM attempt WHERE verdict IS NULL OR phase IN ('leased','running','unknown')",
+                            'SELECT 1 FROM node_block')):
+                        raise StateError(f'{member.directory.name}: GPU work still needs settlement')
+            power = {'target': target, 'batches': batches, 'participants': participants,
+                     'nodes': {}, 'runtime_checked': False}
+        elif target == 'off' and power['target'] == 'cpu' and power['nodes'] == dict.fromkeys(
+                power['participants'], 'cpu'):
+            for name in power['batches']:
+                member = Batch(pool.root / name)
+                with member.db(True) as state:
+                    member.check_close(state)
+            power = {**power, 'target': target, 'nodes': {}}
+        else:
+            raise StateError('Power request does not follow the pool lifecycle')
+        pool.save_power(db, power)
+        return power, pool.power_nodes(db, power)
+
+
+def pooled_power(pool, batch, target, retry=False, seconds=10):
+    if target not in ('cpu', 'off') or type(seconds) is not int or not 0 <= seconds <= 25:
+        raise StateError('Use a cpu/off target and a wait from 0 to 25 seconds')
+    power, nodes = begin_pool_power(pool, batch, target)
+    if target == 'cpu' and not power.get('runtime_checked'):
+        for facts in probe_nodes({'nodes': nodes}):
+            if not facts['ok'] or (facts['gpu_count'] != 0 and not facts['gpu_idle']):
+                raise StateError(f"{facts['node']}: verify the host is reachable with no GPU work")
+        power = pool.record_power(target)
+    errors = {}
+
+    def advance(action, stage):
+        nonlocal power
+        pending = [node for node in nodes if power['nodes'].get(node['id']) not in {stage, 'cpu'}]
+        if not pending:
+            return
+        with ThreadPoolExecutor(max_workers=len(pending)) as workers:
+            jobs = [(node, workers.submit(archive.panel_request, node, power['batches'][0], action,
+                                          timeout=seconds, retry=retry)) for node in pending]
+            for node, job in jobs:
+                try:
+                    if not job.result():
+                        continue
+                    if stage == 'cpu':
+                        with Route(node['route']) as route:
+                            facts = inventory(route, node)
+                        if facts['gpu_count'] != 0 or not facts['outbox_ready']:
+                            raise StateError('Waiting for the bound host to return without a GPU')
+                        settings, _ = archive.transfer_config(node)
+                        archive.transfer_modules()
+                        from worker import run_cloud
+                        run_cloud(settings, 'status')
+                    power = pool.record_power(target, node['id'], stage)
+                except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as error:
+                    errors[node['id']] = str(error)
+
+    if target == 'cpu':
+        advance('drain-off', 'stopped')
+        if set(power['nodes']) == set(power['participants']):
+            advance('cpu', 'cpu')
+    else:
+        advance('final-off', 'off')
+    return {**power, 'complete': power['nodes'] == dict.fromkeys(power['participants'], target), 'errors': errors}
+
+
 def dispatch(batch, command, payload):
+    pool = Pool(batch.directory.parent)
     if command == 'render-index':
         if payload['batch'] != batch.directory.name:
             raise StateError('Binding batch differs from the requested batch')
         _, matrix, _, _, _ = inputs(batch.directory, payload, require_reading=True)
         return {'markdown': render_index(batch.directory, payload, matrix)}
     if command == 'open':
+        admission = None
+        historical_cards = batch.directory / 'guidance' / 'harness' / 'experiments'
+        cards = historical_cards if historical_cards.is_dir() else GUIDE / 'experiments'
         if 'plan_ref' in payload and not batch.path.is_file():
             index_target(batch)
-            result = preflight(batch, payload)
-            if not result['ready']:
-                raise StateError(encode(result))
-        historical_cards = batch.directory / 'guidance' / 'harness' / 'experiments'
-        batch.initialize(payload, historical_cards if historical_cards.is_dir() else GUIDE / 'experiments')
-        Group(batch, payload).initialize()
+            with pool.locked(initialize=True) as db:
+                pool.enroll_existing(db)
+                nodes = pool.for_open(db, payload)
+            admission = preflight(batch, {**payload, 'nodes': nodes})
+            if not admission['ready']:
+                raise StateError(encode(admission))
+        if 'plan_ref' in payload:
+            with pool.locked(initialize=True) as db:
+                if admission:
+                    if pool.for_open(db, payload) != nodes:
+                        raise StateError('Pool membership changed during preflight; retry open')
+                    new_nodes = [node for node in payload['nodes'] if not db.execute(
+                        'SELECT 1 FROM pool_node WHERE id=?', (node['id'],)).fetchone()]
+                    pool.register(db, payload, batch.directory.name, [(node, None) for node in nodes])
+                    for node in nodes:
+                        pool.pin_host(db, node, admission['hosts'][node['id']]['host'])
+                batch.initialize(payload, cards)
+                Group(batch, payload).initialize()
+                pool.enroll_existing(db)
+                if admission:
+                    for node in new_nodes:
+                        pool.admit(db, batch, node, {}, lambda member, candidate: (
+                            admission['hosts'][candidate['id']] if member.directory == batch.directory
+                            else verify_admission(member, candidate)))
+        else:
+            batch.initialize(payload, cards)
+            Group(batch, payload).initialize()
         result = {'batch': batch.directory.name, 'state': str(batch.path)}
         if matrix := batch.reading_matrix():
             result['reading_index'] = str(write_reading_index(batch, payload, matrix))
         return result
     if command == 'status':
-        return batch.status(payload.get('exp'))
+        result = batch.status(payload.get('exp'))
+        if not result['closed'] and pool.path.is_file():
+            with pool.connect(read=True) as db:
+                if pool.member(db, batch.directory.name):
+                    result['pool'] = pool.summary(db)
+                    result['power'] = result['pool']['power']
+        return result
+    if command in ('pool-migrate', 'pool-status', 'pause-pool', 'resume-pool', 'remove-node') or (
+            command in ('add-node', 'power', 'claim') and 'plan_ref' in batch.frozen_binding()):
+        if command == 'pool-status':
+            with pool.connect(read=True) as db:
+                return pool.summary(db)
+        if command in ('pool-migrate', 'pause-pool', 'resume-pool', 'add-node', 'remove-node') or not pool.path.is_file():
+            with pool.locked(initialize=True) as db:
+                pool.enroll_existing(db)
+                if command == 'pool-migrate':
+                    if payload.get('pause') is True:
+                        pool.pause(db, True)
+                    return pool.summary(db)
+                if command in ('pause-pool', 'resume-pool'):
+                    pool.pause(db, command == 'pause-pool')
+                    return pool.summary(db)
+                if command == 'remove-node':
+                    return pool.remove(db, payload['node'], check_retirement_source)
+                if command == 'add-node':
+                    return pool.admit(db, batch, payload['node'], payload.get('roots', {}),
+                                      lambda member, node: verify_admission(member, node, payload.get('retry', False)))
+        if command == 'claim':
+            return shared_claim(pool, batch, payload)
+        if command == 'power':
+            return pooled_power(pool, batch, **payload)
     if command == 'preflight':
         return preflight(batch, payload['binding'], payload.get('retry', False))
     if command in ('group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'pause-group', 'resume-group',
                    'attach-batch', 'resolve-condition'):
+        if command == 'attach-batch' and pool.path.is_file():
+            with pool.locked() as db:
+                if pool.power(db)['target']:
+                    raise StateError('Conditional membership is frozen during pool power operations')
+                return group_operation(batch, command, payload)
         return group_operation(batch, command, payload)
     if command == 'power':
         group = Group(batch)
@@ -571,8 +793,12 @@ def dispatch(batch, command, payload):
     if command == 'index':
         return {'runs': str(output_index(batch))}
     if command == 'close':
-        if not batch.status()['closed']:
-            batch.close()
+        if not batch.is_closed():
+            if pool.path.is_file() and 'plan_ref' in batch.frozen_binding():
+                with pool.locked() as db:
+                    batch.close(pool.power(db))
+            else:
+                batch.close()
         return {'closed': True, 'runs': str(output_index(batch)), 'index': str(completion_index(batch))}
     if command == 'context':
         return {'context': context(batch, **payload)}
@@ -586,6 +812,8 @@ def dispatch(batch, command, payload):
                                                     'baseline': batch.binding()['baseline'],
                                                     **({'batch': batch.directory.name} if 'runner_sha256' in node else {})})
             if command == 'prepare':
+                if node.get('pool_state', 'active') != 'active':
+                    raise StateError('Prepare requires an active node')
                 config = payload.pop('config_file', None)
                 if config:
                     payload['config'] = json.loads(Path(config).read_text(encoding='utf-8-sig'))
@@ -624,6 +852,7 @@ def main():
     parser.add_argument('--input', type=Path, help='JSON payload from a file, or - for stdin')
     parser.add_argument('command', choices=(
         'open', 'preflight', 'plan-digest', 'render-index', 'add-node', 'status', 'bind-root', 'bind-archive', 'archive-handoff',
+        'pool-migrate', 'pool-status', 'pause-pool', 'resume-pool', 'remove-node',
         'assign', 'handoff', 'context', 'probe', 'provision', 'prepare', 'power',
         'group-status', 'complete-reference', 'publish-artifacts', 'freeze-manifest', 'pause-group', 'resume-group',
         'attach-batch', 'resolve-condition',

@@ -2,7 +2,7 @@
 
 修订时间　2026-12-05 23:11（北京时间）
 
-科研自动化框架的源码仓库。当前接入 HER-GF，两台单机单卡共享调度协议。实验方案、批次状态、模型源码、训练数据和本机凭证分别由其原有入口管理。
+科研自动化框架的源码仓库。当前接入 HER-GF，Windows 调度端的共享资源池支持 1–10 台单机单卡。实验方案、批次状态、模型源码、训练数据和本机凭证分别由其原有入口管理。
 
 | 目录 | 内容 |
 |---|---|
@@ -22,7 +22,7 @@ python -B distribute.py research --to F:/Research
 python -B distribute.py research --to F:/Research --check
 ```
 
-两台云端使用稳定根目录 `/root/autodl-tmp/SciOrchestrator`。有仓库副本时运行：
+云端节点使用稳定根目录 `/root/autodl-tmp/SciOrchestrator`。有仓库副本时运行：
 
 ```bash
 python3 -B distribute.py cloud --to /root/autodl-tmp/SciOrchestrator

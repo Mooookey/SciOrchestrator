@@ -279,8 +279,9 @@ class Queue:
 
 
 class Progress:
-    def __init__(self, queue, job, interval=1.0):
+    def __init__(self, queue, job, interval=1.0, callback=None):
         self.queue, self.job, self.interval = queue, job, interval
+        self.callback = callback
         self.previous_time = time.monotonic()
         self.previous_bytes = None
 
@@ -298,4 +299,6 @@ class Progress:
         if count is not None:
             fields["bytes"] = count
         self.queue.update(self.job["id"], **fields)
+        if self.callback:
+            self.callback(count, rate)
         self.previous_time = now

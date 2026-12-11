@@ -8,6 +8,28 @@ import re
 from reading import BATCH_ROLES, FAMILY_ROLES, document, validate_reading
 
 
+MAX_NODES = 10
+
+
+def node_inputs(nodes):
+    if not isinstance(nodes, list) or not 1 <= len(nodes) <= MAX_NODES:
+        raise ValueError(f'Bind 1–{MAX_NODES} single-GPU hosts')
+    for key in ('id', 'route', 'console_instance', 'transfer_instance'):
+        if len({n[key] for n in nodes if isinstance(n.get(key), str) and n[key]}) != len(nodes):
+            raise ValueError(f'Hosts need distinct {key} values')
+    for node in nodes:
+        if node.get('enabled') is not True or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', node['id']):
+            raise ValueError('Supply an enabled node and a valid SSH host alias')
+        for key in ('repository', 'root', 'runner', 'python', 'outbox', 'transfer_state'):
+            if not PurePosixPath(node[key]).is_absolute():
+                raise ValueError(f'{node["id"]}.{key} must be an absolute Linux path')
+        if not re.fullmatch('[a-f0-9]{64}', node['runner_sha256']):
+            raise ValueError(f'{node["id"]}: set runner_sha256')
+        for key in ('expected_bytes', 'package_bytes', 'reserve_bytes'):
+            if type(node[key]) is not int or node[key] <= 0:
+                raise ValueError(f'{node["id"]}.{key} must be positive bytes')
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -74,19 +96,8 @@ def inputs(directory, binding, *, require_reading=False):
         require(re.fullmatch('[a-f0-9]{64}', binding['input'][key]), f'Invalid input.{key}')
     require(config['seed'] == binding['seed'] and config['data']['root'] == binding['scene_root']
             and config['eval'] == binding['evaluation'], 'config.json and binding.json disagree on input or evaluation')
-    nodes = binding['nodes']
-    require(len(nodes) == 2 and all(n['enabled'] is True for n in nodes), 'Bind the two single-GPU hosts')
-    for key in ('id', 'route', 'console_instance', 'transfer_instance'):
-        require(len({n[key] for n in nodes if n[key] and isinstance(n[key], str)}) == 2,
-                f'Both hosts need distinct {key} values')
+    node_inputs(binding['nodes'])
     require(binding.get('quark_root') and binding.get('source_remote'), 'Set quark_root and source_remote')
-    for node in nodes:
-        require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]+', node['id']), 'Invalid SSH host alias')
-        for key in ('repository', 'root', 'runner', 'python', 'outbox', 'transfer_state'):
-            require(PurePosixPath(node[key]).is_absolute(), f'{node["id"]}.{key} must be an absolute Linux path')
-        require(re.fullmatch('[a-f0-9]{64}', node['runner_sha256']), f'{node["id"]}: set runner_sha256')
-        for key in ('expected_bytes', 'package_bytes', 'reserve_bytes'):
-            require(type(node[key]) is int and node[key] > 0, f'{node["id"]}.{key} must be positive bytes')
     rows = []
     known = set()
     for family in matrix['families']:

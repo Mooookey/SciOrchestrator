@@ -59,8 +59,56 @@ def run_cloud(config, *args, records=None):
     return json.loads(result.stdout) if result.stdout else None
 
 
+class TransferSlots:
+    """Prioritize readbacks and add a second source only while bytes are moving."""
+
+    def __init__(self):
+        self.active = {}
+        self.waiting = []
+        self.changed = asyncio.Event()
+        self.serial = 0
+
+    def wake(self):
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    def progress(self, source, count, rate):
+        if source not in self.active:
+            return
+        previous, _ = self.active[source]
+        moving = rate > 0 if rate is not None else count is not None and count > previous
+        self.active[source] = (previous if count is None else count, time.monotonic() if moving else None)
+        self.wake()
+
+    @contextlib.asynccontextmanager
+    async def acquire(self, source, readback):
+        self.serial += 1
+        request = (0 if readback else 1, self.serial, source)
+        self.waiting.append(request)
+        entered = False
+        try:
+            while True:
+                eligible = [row for row in self.waiting if row[2] not in self.active]
+                recent = any(stamp is not None and time.monotonic() - stamp < 10
+                             for _, stamp in self.active.values())
+                if eligible and min(eligible) == request and len(self.active) < (2 if recent else 1):
+                    self.waiting.remove(request)
+                    self.active[source] = (0, None)
+                    entered = True
+                    self.wake()
+                    break
+                await self.changed.wait()
+            yield
+        finally:
+            if entered:
+                del self.active[source]
+            else:
+                self.waiting.remove(request)
+            self.wake()
+
+
 class Worker:
-    def __init__(self, config, state, queue, *, client_lock=None, peers=()):
+    def __init__(self, config, state, queue, *, client_lock=None, peers=(), slots=None):
         self.config, self.state, self.queue = config, state, queue
         self.upload_wake = asyncio.Event()
         self.download_wake = asyncio.Event()
@@ -69,7 +117,12 @@ class Worker:
         self.panel_lock = asyncio.Lock()
         self.client_lock = client_lock if client_lock is not None else asyncio.Lock()
         self.peers = peers
+        self.slots = slots or TransferSlots()
         self.panel = None
+
+    def transfer_progress(self, job):
+        return Progress(self.queue, job, callback=lambda count, rate: self.slots.progress(
+            self.config['instance'], count, rate))
 
     def wake(self):
         self.upload_wake.set()
@@ -218,7 +271,7 @@ class Worker:
 
                 try:
                     uncertain = self.queue.one(job_id)["stage"] == "upload_intent"
-                    transferred = await panel.upload(job, uncertain, Progress(self.queue, job),
+                    transferred = await panel.upload(job, uncertain, self.transfer_progress(job),
                                                      lambda: self.queue.transition(job_id, "upload_intent"),
                                                      lambda: self.check_source(job), ensure_destination)
                     self.queue.put_state("drive_folder:" + job_id, panel.current_drive_folder())
@@ -252,7 +305,7 @@ class Worker:
                 await panel.readback(job, source["directory"], self.queue.state("drive_folder:" + job_id),
                                      stage == "readback_intent",
                                      lambda: self.queue.transition(job_id, "readback_intent"),
-                                     Progress(self.queue, job))
+                                     self.transfer_progress(job))
             verification = await asyncio.to_thread(run_cloud, self.config, "verify-readback", job_id)
         if verification != {key: job[key] for key in ("size", "sha256")}:
             raise TransferError("READBACK_HASH_MISMATCH", "Source readback evidence differs from the submitted package.")
@@ -305,7 +358,11 @@ class Worker:
                 if row["stage"] not in stages or row["error"]:
                     continue
                 try:
-                    await operation(desktop, json.loads(row["job"]), row["stage"])
+                    if self.config.get("archive_mode") == "drive":
+                        async with self.slots.acquire(self.config["instance"], operation == self.verify_drive):
+                            await operation(desktop, json.loads(row["job"]), row["stage"])
+                    else:
+                        await operation(desktop, json.loads(row["job"]), row["stage"])
                 except TransferError as error:
                     if error.code == "READBACK_HASH_MISMATCH":
                         self.queue.transition(row["id"], "drive_ready")
@@ -444,11 +501,12 @@ class Worker:
 
 async def run_coordinator(instances):
     client_lock = asyncio.Lock()
+    slots = TransferSlots()
 
     async def run_instance(config, state, queue):
         peers = tuple(other for _, _, other in instances if other is not queue)
         while True:
-            worker = Worker(config, state, queue, client_lock=client_lock, peers=peers)
+            worker = Worker(config, state, queue, client_lock=client_lock, peers=peers, slots=slots)
             try:
                 await worker.run()
                 return

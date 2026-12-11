@@ -23,7 +23,7 @@ CONDITIONS = {
 class Group:
     def __init__(self, batch, binding=None):
         self.batch = batch
-        self.binding = binding if binding is not None else batch.binding()
+        self.binding = binding if binding is not None else batch.frozen_binding()
         self.spec = self.binding.get('group')
         if self.spec:
             validate_group(self.binding)
@@ -99,13 +99,13 @@ class Group:
 
     def bindings(self, db, complete=True):
         roots = set()
-        primary = self.primary.binding()
+        primary = self.primary.frozen_binding()
         for member in self.members(db):
             if not member.path.is_file() and not complete:
                 continue
             if not member.path.is_file():
                 raise StateError(f'Open shared batch {member.directory.name} first')
-            binding = member.binding()
+            binding = member.frozen_binding()
             self.compatible_member(binding, primary)
             for node in binding['nodes']:
                 identity = (node['id'], node['root'])
@@ -144,7 +144,7 @@ class Group:
     def attach(self, db, path):
         family = self.binding.get('conditional_family')
         self.condition_source(family)
-        self.compatible_member(self.binding, self.primary.binding())
+        self.compatible_member(self.binding, self.primary.frozen_binding())
         if self.mode(db) != 'running' or self.primary.status_power()['target']:
             raise StateError('Conditional batches require an active group before shutdown')
         evidence = self.frozen_evidence(self.batch, path)
